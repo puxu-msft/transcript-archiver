@@ -2,6 +2,14 @@
 //! （`crate::dedup`）+ 单元抽取（`crate::model::message`）+ sse 列式
 //! （`crate::sse`）落盘成一个自包含的 SQLite 冷单元文件。
 //!
+//! **v2 架构（plan.md §5.1 v2 决策）**：manifest（entry 的 ref 结构）与
+//! sse 事件列不再平铺成未压缩关系行（v1 的问题：128 万行 `manifest_ref`
+//! + 34.6 万行 `sse_event`，把去重核已坍缩的重复又以「引用行」形式存
+//! 回来，AC2 压缩比只有 2.35×），而是像 `object_block` 一样——每个
+//! entry 的 ref 结构/sse 事件列编码成 msgpack 帧，累积到阈值再整体 zstd
+//! 压缩落 `manifest_block`/`sse_block`，用 `manifest_locator`/
+//! `sse_locator` 记录 `entry_id → (block_id, offset, length)`。
+//!
 //! **Phase 2 出口接口**（冻结，供 Phase 3/4 依赖，见 `write_cold_unit`/
 //! `crate::coldunit::reader::read_cold_unit` 的函数签名）。
 
@@ -13,12 +21,16 @@ use thiserror::Error;
 
 use crate::coldunit::blocks::BlockLocator;
 use crate::coldunit::codec::{compress_block, decompress_block, BlockCodecError};
+use crate::coldunit::entry_block_buffer::EntryBlockBuffer;
 use crate::coldunit::format::{self, FormatError, DEFAULT_BLOCK_THRESHOLD_BYTES};
-use crate::dedup::hasher::{canonical_msgpack, ContentHash};
+use crate::coldunit::manifest_model::{
+    EntryManifest, EntrySseEvents, ManifestAuxEntry, ManifestRefEntry, ManifestStageEntry, SseEventEntry,
+};
+use crate::dedup::hasher::canonical_msgpack;
 use crate::dedup::object_pool::{FlushedReader, InsertOutcome, ObjectPool};
 use crate::ledger::SourceTier;
 use crate::model::message::{extract_units, UnitKind};
-use crate::model::{AuxFacet, Entry};
+use crate::model::Entry;
 use crate::normalize::strip_volatile;
 use crate::sse::{extract_sse_columns, should_inline_raw};
 
@@ -42,8 +54,8 @@ pub enum WriteError {
     #[error("单个 stage 内出现了多处 sseEvents（当前实现假设每个 (entry, attempt) 至多一处，见 writer.rs 模块文档已知限制）：entry_id={entry_id}, stage={stage}")]
     MultipleSseOccurrencesUnsupported { entry_id: String, stage: String },
 
-    #[error("overlay msgpack 编码失败: {0}")]
-    OverlayEncode(#[source] rmp_serde::encode::Error),
+    #[error("manifest/sse msgpack 编码失败: {0}")]
+    ManifestEncode(#[source] rmp_serde::encode::Error),
 }
 
 /// 一个 session 的归档统计（NFR5 可观测字段的一部分，供调用方汇总进
@@ -79,35 +91,80 @@ pub struct ColdUnitHandle {
 }
 
 /// 从 sqlite 连接读取已 flush 对象字节的实现，供 [`ObjectPool`] 在完整
-/// 字节比对时调用。带一个「最近一次解压的 block」缓存，避免高重复度
-/// session（心跳/keepalive 帧反复命中同一块）反复解压同一个 block
-/// （plan.md §5 minor 修复的落地）。
+/// 字节比对时调用。带一个**多槽**「最近解压的 block」缓存（见
+/// [`FlushedBlockCache`]），避免高重复度 session（心跳/keepalive 帧）
+/// 反复解压同一个 block（plan.md §5 minor 修复的落地）。
+///
+/// **性能修复历史**：最初只缓存「最近一次」单个 block（假设命中大多落在
+/// 同一个块），但真实数据里一个 entry 内会依次处理多种 `kind`
+/// （message/tool/headers/sse_raw/aux……），每种 kind 各自的已落盘对象
+/// 分布在不同 block 里——单槽缓存在 kind 切换时必然失效，导致同一批
+/// 几个 block 被反复解压。实测：写到 700+ 条 entry 后，仅这一处 cache
+/// miss 就在几百个 entry 上产生超过 15 万次 block 解压（`object_block`
+/// 每块 ≤8MB，解压耗时几毫秒到十几毫秒不等，累积起来单 session 慢了几
+/// 分钟）。改为多槽（按 `block_id` 缓存多个已解压 block，容量有界）后，
+/// 同一批 kind 交替出现时各自的最近块都能被缓存命中。
 struct SqliteFlushedReader<'a> {
     conn: &'a Connection,
-    cache: &'a mut Option<(i64, Vec<u8>)>,
+    cache: &'a mut FlushedBlockCache,
 }
 
 impl<'a> FlushedReader for SqliteFlushedReader<'a> {
     fn read_flushed_bytes(&mut self, locator: BlockLocator) -> Vec<u8> {
-        let block_bytes = if let Some((cached_id, cached_bytes)) = self.cache.as_ref() {
-            if *cached_id == locator.block_id {
-                cached_bytes.clone()
-            } else {
-                self.load_and_cache(locator.block_id)
-            }
-        } else {
-            self.load_and_cache(locator.block_id)
-        };
+        let block_bytes = self.cache.get_or_load(locator.block_id, self.conn);
         let start = locator.offset as usize;
         let end = start + locator.length as usize;
         block_bytes[start..end].to_vec()
     }
 }
 
-impl<'a> SqliteFlushedReader<'a> {
-    fn load_and_cache(&mut self, block_id: i64) -> Vec<u8> {
-        let compressed: Vec<u8> = self
-            .conn
+/// 已落盘 `object_block` 的解压结果缓存：容量有界的多槽缓存（FIFO 淘汰，
+/// 而非严格 LRU——足够应对「几种 kind 循环往复」的访问模式，实现简单，
+/// 复杂度换来的边际收益不明显）。
+///
+/// 内存有界（NFR2）：`object_block` 本身受 8MB 累积阈值约束，
+/// `MAX_CACHED_BLOCKS` 个槽 × 8MB ≈ 数十 MB 上限，与 session 总大小无关。
+pub struct FlushedBlockCache {
+    slots: std::collections::VecDeque<(i64, Vec<u8>)>,
+    capacity: usize,
+}
+
+/// 缓存槽数：覆盖 `UnitKind` 的全部变体（message/tool/system_block/
+/// headers/sse_raw/aux/skeleton，共 7 种），每种 kind 在同一时刻最多
+/// 只有一个「当前正在被命中」的已落盘 block，7 个槽足以让一个 entry
+/// 内部按 kind 轮转时全部命中缓存，不需要为了极端场景过度加大容量
+/// （容量越大，最坏情况内存占用越高，见上）。
+const MAX_CACHED_BLOCKS: usize = 8;
+
+impl FlushedBlockCache {
+    pub fn new() -> Self {
+        Self {
+            slots: std::collections::VecDeque::with_capacity(MAX_CACHED_BLOCKS),
+            capacity: MAX_CACHED_BLOCKS,
+        }
+    }
+
+    /// 返回指向缓存内已解压字节的**借用**，不做任何拷贝（性能关键——见
+    /// 下方「性能修复」说明）。
+    ///
+    /// **性能修复（第二轮）**：多槽缓存本身在「命中哪个块」上是对的，
+    /// 但最初的 `get_or_load` 签名返回 `Vec<u8>`（拥有所有权），意味着
+    /// **每次命中都要 clone 一整个已解压 block**（最大 8MB）——调用方
+    /// 其实只需要其中几十到几百字节的一个切片。真实数据里一个 entry 的
+    /// `client_request`/`effective_source`/`upstream_request` 三个 stage
+    /// 各含上千个 message 引用，命中同一个已落盘 `message` kind block
+    /// 上千次，每次都克隆整块 → 单 entry 仅这一处开销就到了 140ms+ 量级，
+    /// 是真正的瓶颈（比最初的「缓存未命中导致重复解压」问题更隐蔽，但
+    /// 数量级相当）。改为返回借用，调用方在返回值生命周期内直接切片，
+    /// 不产生任何额外分配。
+    fn get_or_load(&mut self, block_id: i64, conn: &Connection) -> &Vec<u8> {
+        if let Some(pos) = self.slots.iter().position(|(id, _)| *id == block_id) {
+            // 命中：不改变其在队列中的位置（FIFO 淘汰，简单起见不做
+            // 严格 LRU 的“命中后提到最新”，见结构体文档）。
+            return &self.slots[pos].1;
+        }
+
+        let compressed: Vec<u8> = conn
             .query_row(
                 "SELECT zstd_blob FROM object_block WHERE block_id = ?1",
                 [block_id],
@@ -116,20 +173,43 @@ impl<'a> SqliteFlushedReader<'a> {
             .expect("object_block 行必须存在——writer 内部一致性不变量");
         let decompressed =
             decompress_block(&compressed).expect("已落盘 block 解压失败——数据可能已损坏");
-        *self.cache = Some((block_id, decompressed.clone()));
-        decompressed
+
+        if self.slots.len() >= self.capacity {
+            self.slots.pop_front();
+        }
+        self.slots.push_back((block_id, decompressed));
+        &self.slots.back().unwrap().1
     }
 }
 
-/// 一个 session 的写入会话：持有 sqlite 连接 + object pool 状态。
+impl Default for FlushedBlockCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `manifest_buffer`/`sse_buffer` 内部定位键：`(entry_id, attempt_index)`
+/// 组合，`manifest_locator` 目前只用 `entry_id`（一个 entry 一条
+/// manifest 记录，含其全部 stage），`sse_locator` 用完整组合键（一个
+/// entry 的不同 attempt 理论上可以各有一段 sseEvents，尽管当前
+/// `MultipleSseOccurrencesUnsupported` 限制了每个 stage 至多一处出现，
+/// 不同 stage/attempt 之间仍可能各自贡献一条 sse_locator 记录）。
+type LocatorKey = (String, i64);
+
+/// 一个 session 的写入会话：持有 sqlite 连接 + object pool 状态 + v2 的
+/// manifest/sse 分块缓冲。
 pub struct SessionWriter {
     conn: Connection,
     object_pool: ObjectPool,
     next_block_id: i64,
+    next_manifest_block_id: i64,
+    next_sse_block_id: i64,
     sse_type_ids: HashMap<String, i64>,
     next_sse_type_id: i64,
-    flushed_block_cache: Option<(i64, Vec<u8>)>,
+    flushed_block_cache: FlushedBlockCache,
     source_bytes: u64,
+    manifest_buffer: EntryBlockBuffer<String>,
+    sse_buffer: EntryBlockBuffer<LocatorKey>,
 }
 
 impl SessionWriter {
@@ -137,6 +217,16 @@ impl SessionWriter {
     /// 报错（避免误覆盖已归档的冷单元——归档流程的幂等重入是 Phase 5
     /// ledger 的职责，Phase 2 这里保持「新建失败即失败」的保守行为）。
     pub fn create(path: impl AsRef<Path>, session_id: &str) -> Result<Self, WriteError> {
+        Self::create_with_threshold(path, session_id, DEFAULT_BLOCK_THRESHOLD_BYTES)
+    }
+
+    /// 供阈值敏感性测试等场景自定义 block 阈值（同时应用于 object_block
+    /// 与 manifest_block/sse_block，v2 三者共用同一套分块策略）。
+    pub fn create_with_threshold(
+        path: impl AsRef<Path>,
+        session_id: &str,
+        threshold_bytes: usize,
+    ) -> Result<Self, WriteError> {
         let path = path.as_ref();
         if path.exists() {
             return Err(WriteError::Sqlite(rusqlite::Error::SqliteFailure(
@@ -152,33 +242,24 @@ impl SessionWriter {
         )?;
         // 整个 session 的写入在一个事务内完成：单条 INSERT 默认各自
         // autocommit，逐条 fsync 会让哪怕几十条记录的 session 也慢到
-        // 分钟级（本地磁盘每次 fsync 数十毫秒量级）；批量写入用单一事务，
-        // 收尾统一提交 + 一次性 wal_checkpoint，既保证崩溃安全（事务提交
-        // 前任何中断都不会留下部分写入的冷单元），又避免不必要的重复
-        // fsync 开销（NFR2 性能要求的一部分。Phase 2 收尾真实数据基准
-        // 发现：改这一处从「逐条 autocommit」到「单事务」，1445-entry
-        // 级 session 的写入耗时从分钟级降到秒级）。
+        // 分钟级；批量写入用单一事务，收尾统一提交 + 一次性
+        // wal_checkpoint（NFR2 性能要求；Phase 2 收尾真实数据基准发现，
+        // 这一处从「逐条 autocommit」改为「单事务」把 1445-entry 级
+        // session 的写入耗时从分钟级降到秒级）。
         conn.execute("BEGIN IMMEDIATE", [])?;
         Ok(Self {
             conn,
-            object_pool: ObjectPool::new(DEFAULT_BLOCK_THRESHOLD_BYTES),
+            object_pool: ObjectPool::new(threshold_bytes),
             next_block_id: 1,
+            next_manifest_block_id: 1,
+            next_sse_block_id: 1,
             sse_type_ids: HashMap::new(),
             next_sse_type_id: 1,
-            flushed_block_cache: None,
+            flushed_block_cache: FlushedBlockCache::new(),
             source_bytes: 0,
+            manifest_buffer: EntryBlockBuffer::new(threshold_bytes),
+            sse_buffer: EntryBlockBuffer::new(threshold_bytes),
         })
-    }
-
-    /// 供阈值敏感性测试等场景自定义 block 阈值。
-    pub fn create_with_threshold(
-        path: impl AsRef<Path>,
-        session_id: &str,
-        threshold_bytes: usize,
-    ) -> Result<Self, WriteError> {
-        let mut writer = Self::create(path, session_id)?;
-        writer.object_pool = ObjectPool::new(threshold_bytes);
-        Ok(writer)
     }
 
     /// 写入一个 entry（含其 head_payload 作为一个伪 stage `__head__` +
@@ -213,29 +294,61 @@ impl SessionWriter {
             ],
         )?;
 
+        let mut manifest_stages = Vec::with_capacity(entry.stages.len() + 1);
+        let mut pending_sse: Vec<EntrySseEvents> = Vec::new();
+
         // head_payload 统一当作伪 stage `__head__`（attempt_index -1）
         // 处理——legacy 行的完整 entry 本体、新行的 head-meta 摘要都走
         // 同一条流水线，不特殊化（见 writer.rs 模块文档）。
-        self.write_stage_payload(&entry.id, "__head__", -1, &entry.head_payload)?;
-
-        for stage in &entry.stages {
-            self.write_stage_payload(&entry.id, &stage.stage, stage.attempt_index, &stage.payload)?;
+        let (head_manifest_stage, head_sse) =
+            self.process_stage_payload(&entry.id, "__head__", -1, &entry.head_payload)?;
+        manifest_stages.push(head_manifest_stage);
+        if let Some(sse) = head_sse {
+            pending_sse.push(sse);
         }
 
+        for stage in &entry.stages {
+            let (manifest_stage, sse) =
+                self.process_stage_payload(&entry.id, &stage.stage, stage.attempt_index, &stage.payload)?;
+            manifest_stages.push(manifest_stage);
+            if let Some(sse) = sse {
+                pending_sse.push(sse);
+            }
+        }
+
+        let mut manifest_aux = Vec::with_capacity(entry.aux.len());
         for aux in &entry.aux {
-            self.write_aux_facet(&entry.id, aux)?;
+            let obj_id = self.insert_unit(UnitKind::Aux, &serde_json::Value::String(aux.text.clone()))?;
+            manifest_aux.push(ManifestAuxEntry {
+                source: aux.source.clone(),
+                obj_id,
+            });
+        }
+
+        let entry_manifest = EntryManifest {
+            entry_id: entry.id.clone(),
+            stages: manifest_stages,
+            aux: manifest_aux,
+        };
+        self.append_entry_manifest(&entry.id, &entry_manifest)?;
+
+        for sse in pending_sse {
+            self.append_sse_events(sse)?;
         }
 
         Ok(())
     }
 
-    fn write_stage_payload(
+    /// 处理一个 stage payload：抽取单元 → 去重 → 剥离易失标记 → 组装成
+    /// [`ManifestStageEntry`]；若含 sseEvents，额外返回待写入的
+    /// [`EntrySseEvents`]（调用方决定何时 append）。
+    fn process_stage_payload(
         &mut self,
         entry_id: &str,
         stage: &str,
         attempt_index: i64,
         payload: &serde_json::Value,
-    ) -> Result<(), WriteError> {
+    ) -> Result<(ManifestStageEntry, Option<EntrySseEvents>), WriteError> {
         let result = extract_units(payload);
 
         if result.sse_occurrences.len() > 1 {
@@ -245,39 +358,30 @@ impl SessionWriter {
             });
         }
 
-        let skeleton_hash = self.insert_unit(UnitKind::Skeleton, &result.skeleton)?;
+        let skeleton_obj_id = self.insert_unit(UnitKind::Skeleton, &result.skeleton)?;
 
-        self.conn.execute(
-            "INSERT INTO manifest_stage (entry_id, stage, attempt_index, skeleton_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![entry_id, stage, attempt_index, skeleton_hash.to_vec(), 0i64],
-        )?;
-
+        let mut refs = Vec::with_capacity(result.units.len());
         for unit in &result.units {
             let (clean_value, overlay) = strip_volatile(&unit.value);
-            let unit_hash = self.insert_unit(unit.kind, &clean_value)?;
-
-            let overlay_bytes = if overlay.is_empty() {
-                None
-            } else {
-                Some(rmp_serde::to_vec(&overlay).map_err(WriteError::OverlayEncode)?)
-            };
-
-            self.conn.execute(
-                "INSERT INTO manifest_ref (entry_id, stage, attempt_index, array_key, ref_index, unit_hash, overlay_msgpack) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
-                    entry_id,
-                    stage,
-                    attempt_index,
-                    unit.array_key,
-                    unit.ref_index as i64,
-                    unit_hash.to_vec(),
-                    overlay_bytes,
-                ],
-            )?;
+            let obj_id = self.insert_unit(unit.kind, &clean_value)?;
+            refs.push(ManifestRefEntry {
+                array_key: unit.array_key.clone(),
+                ref_index: unit.ref_index as i64,
+                obj_id,
+                overlay: if overlay.is_empty() { None } else { Some(overlay) },
+            });
         }
 
-        if let Some(occurrence) = result.sse_occurrences.first() {
+        let manifest_stage = ManifestStageEntry {
+            stage: stage.to_string(),
+            attempt_index,
+            skeleton_obj_id,
+            refs,
+        };
+
+        let sse_events = if let Some(occurrence) = result.sse_occurrences.first() {
             let columns = extract_sse_columns(&occurrence.events);
+            let mut events = Vec::with_capacity(columns.len());
             for col in &columns {
                 let type_id = col
                     .type_name
@@ -285,15 +389,15 @@ impl SessionWriter {
                     .map(|name| self.get_or_create_sse_type_id(name))
                     .transpose()?;
 
-                let (raw_hash, raw_inline): (Option<Vec<u8>>, Option<Vec<u8>>) = match &col.raw {
+                let (raw_obj_id, raw_inline): (Option<i64>, Option<Vec<u8>>) = match &col.raw {
                     None => (None, None),
                     Some(raw) if should_inline_raw(raw) => (None, Some(raw.as_bytes().to_vec())),
                     Some(raw) => {
-                        let hash = self.insert_unit(
+                        let obj_id = self.insert_unit(
                             UnitKind::SseRaw,
                             &serde_json::Value::String(raw.clone()),
                         )?;
-                        (Some(hash.to_vec()), None)
+                        (Some(obj_id), None)
                     }
                 };
 
@@ -306,23 +410,25 @@ impl SessionWriter {
                     )
                 };
 
-                self.conn.execute(
-                    "INSERT INTO sse_event (entry_id, attempt_index, seq, offset_ms, type_id, raw_hash, raw_inline, extra_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    rusqlite::params![entry_id, attempt_index, col.seq, col.offset_ms, type_id, raw_hash, raw_inline, extra_json],
-                )?;
+                events.push(SseEventEntry {
+                    seq: col.seq,
+                    offset_ms: col.offset_ms,
+                    type_id,
+                    raw_obj_id,
+                    raw_inline,
+                    extra_json,
+                });
             }
-        }
+            Some(EntrySseEvents {
+                entry_id: entry_id.to_string(),
+                attempt_index,
+                events,
+            })
+        } else {
+            None
+        };
 
-        Ok(())
-    }
-
-    fn write_aux_facet(&mut self, entry_id: &str, aux: &AuxFacet) -> Result<(), WriteError> {
-        let hash = self.insert_unit(UnitKind::Aux, &serde_json::Value::String(aux.text.clone()))?;
-        self.conn.execute(
-            "INSERT INTO manifest_aux (entry_id, source, aux_hash) VALUES (?1, ?2, ?3)",
-            rusqlite::params![entry_id, aux.source, hash.to_vec()],
-        )?;
-        Ok(())
+        Ok((manifest_stage, sse_events))
     }
 
     fn get_or_create_sse_type_id(&mut self, type_name: &str) -> Result<i64, WriteError> {
@@ -341,8 +447,8 @@ impl SessionWriter {
 
     /// 插入一个去重单元：canonical 化 → 哈希 → 查重（含完整字节比对）→
     /// 若是新内容则追加进对应 kind 的累积缓冲区；若缓冲区达到 flush
-    /// 阈值则立即压缩落盘。
-    fn insert_unit(&mut self, kind: UnitKind, value: &serde_json::Value) -> Result<ContentHash, WriteError> {
+    /// 阈值则立即压缩落盘。返回 `obj_id`（v2 整数代理键）。
+    fn insert_unit(&mut self, kind: UnitKind, value: &serde_json::Value) -> Result<i64, WriteError> {
         let outcome = {
             let mut reader = SqliteFlushedReader {
                 conn: &self.conn,
@@ -351,32 +457,29 @@ impl SessionWriter {
             self.object_pool.insert(kind, value, &mut reader)
         };
 
-        let hash = match outcome {
-            InsertOutcome::Inserted { hash } | InsertOutcome::Deduplicated { hash } => hash,
+        let obj_id = match outcome {
+            InsertOutcome::Inserted { obj_id, .. } | InsertOutcome::Deduplicated { obj_id, .. } => obj_id,
             InsertOutcome::HashCollision { .. } => {
                 return Err(WriteError::HashCollisionDetected { kind })
             }
         };
 
         if self.object_pool.buffers_mut().buffer_mut(kind).should_flush() {
-            self.flush_kind(kind)?;
+            self.flush_object_kind(kind)?;
         }
 
-        Ok(hash)
+        Ok(obj_id)
     }
 
     /// 把某个 kind 当前累积的缓冲区整体压缩落盘为一个新 `object_block`，
-    /// 并把该批次内全部对象的定位写入 `object_index`、更新 object pool
-    /// 的去重表状态（Buffered → Flushed）。
+    /// 并把该批次内全部对象的定位写入 `object_index`（含 `obj_id`）、
+    /// 更新 object pool 的去重表状态（Buffered → Flushed）。
     ///
     /// **性能关键（Phase 2 收尾真实数据基准发现并修复的根因之一）**：
     /// `to_flush` 直接来自 `KindBuffer::take_buffer()` 返回的「本批次
     /// 追加过的哈希列表」（O(本批次对象数)），而不是扫描整个
-    /// `DedupTable`（O(session 至今全部唯一对象数)）——早期实现用后者，
-    /// 在真实大 session（1445 entry，相邻 entry 高度重叠）上导致 flush
-    /// 总代价随 session 增长呈平方级恶化。见
-    /// `coldunit::blocks::KindBuffer` 的模块文档。
-    fn flush_kind(&mut self, kind: UnitKind) -> Result<(), WriteError> {
+    /// `DedupTable`（O(session 至今全部唯一对象数)）。
+    fn flush_object_kind(&mut self, kind: UnitKind) -> Result<(), WriteError> {
         let (raw_bytes, to_flush) = self.object_pool.buffers_mut().buffer_mut(kind).take_buffer();
         if raw_bytes.is_empty() {
             return Ok(());
@@ -392,9 +495,15 @@ impl SessionWriter {
         )?;
 
         for (hash, offset, length) in &to_flush {
+            let obj_id = self
+                .object_pool
+                .dedup_table()
+                .get(hash)
+                .map(|(id, _)| id)
+                .expect("刚插入的 hash 必须存在于 dedup_table");
             self.conn.execute(
-                "INSERT INTO object_index (hash, kind, block_id, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![hash.to_vec(), kind.as_str(), block_id, *offset as i64, *length as i64],
+                "INSERT INTO object_index (obj_id, hash, kind, block_id, offset, length) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![obj_id, hash.to_vec(), kind.as_str(), block_id, *offset as i64, *length as i64],
             )?;
         }
         for (hash, offset, length) in to_flush {
@@ -411,13 +520,82 @@ impl SessionWriter {
         Ok(())
     }
 
+    /// 把一个 entry 的 [`EntryManifest`] 编码成 msgpack 帧，追加进
+    /// `manifest_buffer`；达到阈值则立即 flush。
+    fn append_entry_manifest(&mut self, entry_id: &str, manifest: &EntryManifest) -> Result<(), WriteError> {
+        let bytes = rmp_serde::to_vec(manifest).map_err(WriteError::ManifestEncode)?;
+        self.manifest_buffer.append(entry_id.to_string(), &bytes);
+        if self.manifest_buffer.should_flush() {
+            self.flush_manifest_buffer()?;
+        }
+        Ok(())
+    }
+
+    /// 把一个 entry+attempt 的 [`EntrySseEvents`] 编码成 msgpack 帧，追加
+    /// 进 `sse_buffer`；达到阈值则立即 flush。
+    fn append_sse_events(&mut self, sse: EntrySseEvents) -> Result<(), WriteError> {
+        let key: LocatorKey = (sse.entry_id.clone(), sse.attempt_index);
+        let bytes = rmp_serde::to_vec(&sse).map_err(WriteError::ManifestEncode)?;
+        self.sse_buffer.append(key, &bytes);
+        if self.sse_buffer.should_flush() {
+            self.flush_sse_buffer()?;
+        }
+        Ok(())
+    }
+
+    fn flush_manifest_buffer(&mut self) -> Result<(), WriteError> {
+        let (raw_bytes, batch) = self.manifest_buffer.take_buffer();
+        if raw_bytes.is_empty() {
+            return Ok(());
+        }
+        let block_id = self.next_manifest_block_id;
+        self.next_manifest_block_id += 1;
+
+        let compressed = compress_block(&raw_bytes)?;
+        self.conn.execute(
+            "INSERT INTO manifest_block (block_id, zstd_blob) VALUES (?1, ?2)",
+            rusqlite::params![block_id, compressed],
+        )?;
+        for (entry_id, offset, length) in batch {
+            self.conn.execute(
+                "INSERT INTO manifest_locator (entry_id, block_id, offset, length) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![entry_id, block_id, offset as i64, length as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn flush_sse_buffer(&mut self) -> Result<(), WriteError> {
+        let (raw_bytes, batch) = self.sse_buffer.take_buffer();
+        if raw_bytes.is_empty() {
+            return Ok(());
+        }
+        let block_id = self.next_sse_block_id;
+        self.next_sse_block_id += 1;
+
+        let compressed = compress_block(&raw_bytes)?;
+        self.conn.execute(
+            "INSERT INTO sse_block (block_id, zstd_blob) VALUES (?1, ?2)",
+            rusqlite::params![block_id, compressed],
+        )?;
+        for ((entry_id, attempt_index), offset, length) in batch {
+            self.conn.execute(
+                "INSERT INTO sse_locator (entry_id, attempt_index, block_id, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![entry_id, attempt_index, block_id, offset as i64, length as i64],
+            )?;
+        }
+        Ok(())
+    }
+
     /// 收尾：flush 全部剩余（未达阈值）缓冲区，记录统计信息，返回冷单元
     /// 句柄。消费 `self`（写入会话一次性使用，收尾后连接关闭）。
     pub fn finish(mut self, path: std::path::PathBuf) -> Result<ColdUnitHandle, WriteError> {
         let remaining_kinds = self.object_pool.buffers_mut().kinds_non_empty();
         for kind in remaining_kinds {
-            self.flush_kind(kind)?;
+            self.flush_object_kind(kind)?;
         }
+        self.flush_manifest_buffer()?;
+        self.flush_sse_buffer()?;
 
         self.conn.execute(
             "INSERT INTO cold_meta (k, v) VALUES ('object_count', ?1)",
@@ -432,13 +610,14 @@ impl SessionWriter {
         let collisions = self.object_pool.total_collisions();
         let source_bytes = self.source_bytes;
 
-        // 提交整个 session 的写入事务（见 `create()` 的 BEGIN IMMEDIATE
-        // 注释），随后做一次 fsync 落盘：显式 checkpoint + 关闭连接，确保
-        // 数据真正写入磁盘（NFR3「已落持久存储」的一部分；完整的「可重读
-        // 校验」由调用方在 finish 返回后另行执行一次只读打开+读取，见
-        // Phase 3 的第四闸门实现，Phase 2 只保证这里的写入路径本身是
-        // fsync 过的）。`PRAGMA wal_checkpoint` 返回一行结果（busy/log/
-        // checkpointed 三个整数），必须用 query_row 而非 execute。
+        // 提交整个 session 的写入事务（见 `create_with_threshold()` 的
+        // BEGIN IMMEDIATE 注释），随后做一次 fsync 落盘：显式 checkpoint
+        // + 关闭连接，确保数据真正写入磁盘（NFR3「已落持久存储」的
+        // 一部分；完整的「可重读校验」由调用方在 finish 返回后另行执行
+        // 一次只读打开+读取，见 Phase 3 的第四闸门实现，Phase 2 只保证
+        // 这里的写入路径本身是 fsync 过的）。`PRAGMA wal_checkpoint`
+        // 返回一行结果（busy/log/checkpointed 三个整数），必须用
+        // query_row 而非 execute。
         self.conn.execute("COMMIT", [])?;
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
@@ -492,20 +671,13 @@ fn estimate_entry_source_bytes(entry: &Entry) -> u64 {
 /// **接口设计要点（NFR2 内存有界，Phase 2 收尾真实数据基准发现并修复的
 /// 问题）**：`entries` 是 `IntoIterator<Item = Entry>`（**流式消费**，逐个
 /// 取出立即写入并丢弃），而不是 `&[Entry]`。原因：真实超大 session
-/// （如 exp 采样的 1445-entry session，`~/.local/share/copilot-api/
-/// history.db` 里 head+stage 逻辑字节约 689MB）每个 entry 的
-/// `messages`/`system` 等字段包含几乎整段增长的对话历史（Claude Code
-/// 每轮重发整段对话），若调用方先把该 session 的全部 `Entry` collect 进
-/// 一个 `Vec` 再传给 `write_cold_unit`，内存占用会随 entry 数近似
-/// 平方增长（因为相邻 entry 的内容高度重叠但仍各自占用独立内存），
-/// 实测把一次性基准进程的 RSS 顶到 8GB+ 并触发 OOM——这正是 NFR2/R2
-/// 反复强调「历史多次 OOM」的同一类根因。把接口改成流式消费后，调用方
-/// （`db::hot::list_entry_ids` 逐 id 查询 + `read_entry` 逐条解析）可以
-/// 用一个 lazy iterator（如 `ids.iter().map(|id| read_entry(conn, id))`）
-/// 喂给本函数，任意时刻只有「当前正在处理的一个 entry」常驻内存，写入
-/// 完成后立即释放，内存峰值不再随 session 内 entry 数增长。
+/// （如 exp 采样的 1445-entry session）每个 entry 的 `messages`/`system`
+/// 等字段包含几乎整段增长的对话历史（Claude Code 每轮重发整段对话），
+/// 若调用方先把整个 session 的全部 `Entry` collect 进一个 `Vec`，内存
+/// 占用会随 entry 数近似平方增长。把接口改成流式消费后，任意时刻只有
+/// 「当前正在处理的一个 entry」常驻内存。
 ///
-/// 冻结签名：
+/// 冻结签名（v2 未改变）：
 /// ```ignore
 /// pub fn write_cold_unit<I>(
 ///     path: impl AsRef<Path>,

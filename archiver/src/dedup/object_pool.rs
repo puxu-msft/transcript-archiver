@@ -1,6 +1,6 @@
 //! session 内去重表：把 [`crate::dedup::hasher`] 的内容哈希 +
 //! [`crate::coldunit::blocks`] 的分块缓冲组合成一个「插入去重单元 →
-//! 拿到定位」的高层 API，供 `coldunit::writer` 驱动实际落盘。
+//! 拿到 obj_id 定位」的高层 API，供 `coldunit::writer` 驱动实际落盘。
 //!
 //! 本模块本身**不做 sqlite I/O**（保持与存储格式解耦，便于单元测试不依赖
 //! 真实文件）：已落盘（flushed）对象的完整字节比对需要解压对应
@@ -13,18 +13,30 @@ use crate::dedup::hasher::{canonical_msgpack, compare_bucket, content_hash, Buck
 use crate::model::message::UnitKind;
 use serde_json::Value;
 
-/// 插入一个去重单元后的结果。
+/// 插入一个去重单元后的结果。`obj_id` 是 v2 新增的整数代理键（plan.md
+/// §5.1 v2 决策 a），供调用方（`coldunit::writer`）在 `manifest_block`/
+/// `sse_block` 里写引用时使用，取代 v1 直接存 32 字节原始 hash 的做法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertOutcome {
-    /// 内容此前未出现过，已追加进对应 kind 的累积缓冲区。
-    Inserted { hash: ContentHash },
-    /// 内容与已有对象完全相同（完整字节比对确认），复用已有引用，未产生
-    /// 新的存储占用。
-    Deduplicated { hash: ContentHash },
+    /// 内容此前未出现过，已追加进对应 kind 的累积缓冲区，分配了新 obj_id。
+    Inserted { hash: ContentHash, obj_id: i64 },
+    /// 内容与已有对象完全相同（完整字节比对确认），复用已有 obj_id，未
+    /// 产生新的存储占用。
+    Deduplicated { hash: ContentHash, obj_id: i64 },
     /// sha256 碰撞：哈希相同但字节不同（NFR1 要求分桶存储，不能静默合并）。
     /// 真实 sha256 碰撞概率极低（PoC 实测 0），此分支主要是防御性存在，
     /// 但绝不会被静默吞掉——调用方应把它当作需要人工介入的严重异常上报。
     HashCollision { hash: ContentHash },
+}
+
+impl InsertOutcome {
+    /// 提取 `obj_id`（`Inserted`/`Deduplicated` 分支才有意义）。
+    pub fn obj_id(&self) -> Option<i64> {
+        match self {
+            InsertOutcome::Inserted { obj_id, .. } | InsertOutcome::Deduplicated { obj_id, .. } => Some(*obj_id),
+            InsertOutcome::HashCollision { .. } => None,
+        }
+    }
 }
 
 /// 供 [`ObjectPool`] 读取「已落盘（flushed）」对象原始字节的回调接口，由
@@ -70,7 +82,7 @@ impl ObjectPool {
     /// 插入一个去重单元（**已剥离易失标记的干净值**——调用方
     /// `coldunit::writer` 负责在调用本函数前先用
     /// `normalize::strip_volatile` 剥离；本函数只管干净值的去重，不关心
-    /// overlay，overlay 由 writer 单独持久化进 `manifest_ref.overlay_msgpack`）。
+    /// overlay，overlay 由 writer 随 ref 一起编码进 `manifest_block`）。
     ///
     /// `flushed_reader`：当哈希命中一个「已落盘」对象时，用它解压对应
     /// block 取得原始字节用于完整比对（NFR1 强制要求，不允许仅凭哈希
@@ -87,7 +99,7 @@ impl ObjectPool {
         match self.dedup_table.get(&hash) {
             None => {
                 let (offset, length) = self.buffers.buffer_mut(kind).append(hash, &bytes);
-                self.dedup_table.insert(
+                let obj_id = self.dedup_table.insert_new(
                     hash,
                     ObjectLocation::Buffered {
                         kind,
@@ -95,25 +107,25 @@ impl ObjectPool {
                         length,
                     },
                 );
-                InsertOutcome::Inserted { hash }
+                InsertOutcome::Inserted { hash, obj_id }
             }
-            Some(ObjectLocation::Buffered { kind, offset, length }) => {
+            Some((obj_id, ObjectLocation::Buffered { kind, offset, length })) => {
                 // 完整字节比对性能路径：命中对象仍在当前未 flush 的累积
                 // 缓冲区内，直接切片读取，不涉及任何解压（plan.md §5
                 // minor 修复的核心）。
                 let existing_bytes = self.buffers.buffer_mut(kind).slice(offset, length).to_vec();
-                self.resolve_match(hash, &existing_bytes, &bytes)
+                self.resolve_match(hash, obj_id, &existing_bytes, &bytes)
             }
-            Some(ObjectLocation::Flushed(locator)) => {
+            Some((obj_id, ObjectLocation::Flushed(locator))) => {
                 let existing_bytes = flushed_reader.read_flushed_bytes(locator);
-                self.resolve_match(hash, &existing_bytes, &bytes)
+                self.resolve_match(hash, obj_id, &existing_bytes, &bytes)
             }
         }
     }
 
-    fn resolve_match(&mut self, hash: ContentHash, existing_bytes: &[u8], new_bytes: &[u8]) -> InsertOutcome {
+    fn resolve_match(&mut self, hash: ContentHash, obj_id: i64, existing_bytes: &[u8], new_bytes: &[u8]) -> InsertOutcome {
         match compare_bucket(existing_bytes, new_bytes) {
-            BucketMatch::Identical => InsertOutcome::Deduplicated { hash },
+            BucketMatch::Identical => InsertOutcome::Deduplicated { hash, obj_id },
             BucketMatch::Collision => {
                 self.total_collisions += 1;
                 InsertOutcome::HashCollision { hash }
@@ -157,6 +169,7 @@ mod tests {
         let outcome = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "hi"}), &mut no_flush);
         assert!(matches!(outcome, InsertOutcome::Inserted { .. }));
         assert_eq!(pool.unique_count(), 1);
+        assert_eq!(outcome.obj_id(), Some(1));
     }
 
     #[test]
@@ -171,15 +184,17 @@ mod tests {
         assert!(matches!(first, InsertOutcome::Inserted { .. }));
         assert!(matches!(second, InsertOutcome::Deduplicated { .. }));
         assert_eq!(pool.unique_count(), 1, "去重后唯一对象数应为 1，不应重复存储");
+        assert_eq!(first.obj_id(), second.obj_id(), "去重命中应复用同一个 obj_id");
     }
 
     #[test]
     fn insert_different_values_are_both_kept() {
         let mut pool = ObjectPool::new(1024 * 1024);
         let mut no_flush = NoFlushedObjects;
-        pool.insert(UnitKind::Message, &json!({"role": "user", "content": "a"}), &mut no_flush);
-        pool.insert(UnitKind::Message, &json!({"role": "user", "content": "b"}), &mut no_flush);
+        let o1 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "a"}), &mut no_flush);
+        let o2 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "b"}), &mut no_flush);
         assert_eq!(pool.unique_count(), 2);
+        assert_ne!(o1.obj_id(), o2.obj_id());
     }
 
     #[test]

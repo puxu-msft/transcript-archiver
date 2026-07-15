@@ -1,6 +1,14 @@
 //! 冷单元读取：把一个冷单元 SQLite 文件重建回可与源 [`crate::model::Entry`]
 //! 做 canonical 比较的结构（供 [`crate::verify`] 驱动 FR4 强制无损校验）。
 //!
+//! **v2 架构**（plan.md §5.1 v2 决策）：每个 entry 的 ref 结构/sse 事件列
+//! 不再是 `manifest_ref`/`sse_event` 平铺关系行，而是 msgpack 帧压在
+//! `manifest_block`/`sse_block` 里，先按 `manifest_locator`/`sse_locator`
+//! 定位到 `(block_id, offset, length)`，惰性解压对应 block、切片出该
+//! entry 的帧、再 msgpack 解码。对象本身（message/tool/skeleton/…）通过
+//! `obj_id`（整数代理键）经 `object_index` 定位到 `object_block`，与 v1
+//! 相同的模式，只是引用从 32 字节 hash 变成 4-8 字节整数。
+//!
 //! **Phase 2 出口接口（冻结）**：`read_cold_unit` 的函数签名，供 Phase 3/4
 //! 依赖（见模块级文档）。
 
@@ -13,10 +21,10 @@ use thiserror::Error;
 
 use crate::coldunit::codec::{decompress_block, BlockCodecError};
 use crate::coldunit::format::{self, FormatError};
-use crate::dedup::hasher::ContentHash;
-use crate::model::message::{rebuild_from_skeleton, UnitKind};
-use crate::normalize::{apply_overlay, ApplyOverlayError, VolatileOverlay};
-use crate::sse::rebuild_sse_events;
+use crate::coldunit::manifest_model::EntryManifest;
+use crate::model::message::rebuild_from_skeleton;
+use crate::normalize::{apply_overlay, ApplyOverlayError};
+use crate::sse::{rebuild_sse_events, SseEventColumnar};
 
 #[derive(Debug, Error)]
 pub enum ReadError {
@@ -29,8 +37,11 @@ pub enum ReadError {
     #[error(transparent)]
     Codec(#[from] BlockCodecError),
 
-    #[error("object_index 引用了不存在的 hash（冷单元可能已损坏）: {hash}")]
-    MissingObject { hash: String },
+    #[error("object_index 引用了不存在的 obj_id（冷单元可能已损坏）: {obj_id}")]
+    MissingObject { obj_id: i64 },
+
+    #[error("manifest_locator 引用了不存在的 entry_id（冷单元可能已损坏）: {entry_id}")]
+    MissingManifestLocator { entry_id: String },
 
     #[error("overlay 贴回失败（entry_id={entry_id}, stage={stage}）: {source}")]
     OverlayApply {
@@ -40,8 +51,8 @@ pub enum ReadError {
         source: ApplyOverlayError,
     },
 
-    #[error("overlay msgpack 解码失败: {0}")]
-    OverlayDecode(#[source] rmp_serde::decode::Error),
+    #[error("manifest msgpack 解码失败: {0}")]
+    ManifestDecode(#[source] rmp_serde::decode::Error),
 
     #[error("unit msgpack 解码失败: {0}")]
     UnitDecode(#[source] rmp_serde::decode::Error),
@@ -73,6 +84,25 @@ pub struct AssembledSession {
     pub entries: Vec<AssembledEntry>,
 }
 
+/// 惰性解压缓存：`object_block`/`manifest_block`/`sse_block` 各自的
+/// `block_id -> 解压后字节` 缓存，避免同一个 block 被多个 entry/对象
+/// 反复解压（校验/读取场景下同一 block 常被多次引用）。
+struct BlockCaches {
+    object_blocks: HashMap<i64, Vec<u8>>,
+    manifest_blocks: HashMap<i64, Vec<u8>>,
+    sse_blocks: HashMap<i64, Vec<u8>>,
+}
+
+impl BlockCaches {
+    fn new() -> Self {
+        Self {
+            object_blocks: HashMap::new(),
+            manifest_blocks: HashMap::new(),
+            sse_blocks: HashMap::new(),
+        }
+    }
+}
+
 /// 只读打开一个冷单元文件并重建整个 session。
 ///
 /// 冻结签名：
@@ -91,7 +121,7 @@ pub fn read_cold_unit(path: impl AsRef<Path>) -> Result<AssembledSession, ReadEr
         )
         .unwrap_or_default();
 
-    let mut block_cache: HashMap<i64, Vec<u8>> = HashMap::new();
+    let mut caches = BlockCaches::new();
 
     let entry_ids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT entry_id FROM manifest_entry ORDER BY entry_id")?;
@@ -107,31 +137,33 @@ pub fn read_cold_unit(path: impl AsRef<Path>) -> Result<AssembledSession, ReadEr
             |row| row.get(0),
         )?;
 
-        let stage_rows: Vec<(String, i64)> = {
-            let mut stmt = conn.prepare(
-                "SELECT stage, attempt_index FROM manifest_stage WHERE entry_id = ?1 ORDER BY stage, attempt_index",
-            )?;
-            stmt.query_map([&entry_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let manifest = read_entry_manifest(&conn, &entry_id, &mut caches)?;
 
         let mut head_payload = Value::Null;
         let mut stages = Vec::new();
 
-        for (stage, attempt_index) in stage_rows {
-            let assembled = read_stage(&conn, &entry_id, &stage, attempt_index, &mut block_cache)?;
-            if stage == "__head__" {
-                head_payload = assembled;
+        for manifest_stage in &manifest.stages {
+            let payload = rebuild_stage_payload(&conn, &entry_id, manifest_stage, &mut caches)?;
+            if manifest_stage.stage == "__head__" {
+                head_payload = payload;
             } else {
                 stages.push(AssembledStage {
-                    stage,
-                    attempt_index,
-                    payload: assembled,
+                    stage: manifest_stage.stage.clone(),
+                    attempt_index: manifest_stage.attempt_index,
+                    payload,
                 });
             }
         }
 
-        let aux = read_aux(&conn, &entry_id, &mut block_cache)?;
+        let mut aux = Vec::with_capacity(manifest.aux.len());
+        for aux_entry in &manifest.aux {
+            let value = read_object_value(&conn, aux_entry.obj_id, &mut caches)?;
+            let text = value.as_str().unwrap_or_default().to_string();
+            aux.push(crate::model::AuxFacet {
+                source: aux_entry.source.clone(),
+                text,
+            });
+        }
 
         entries.push(AssembledEntry {
             entry_id,
@@ -145,50 +177,65 @@ pub fn read_cold_unit(path: impl AsRef<Path>) -> Result<AssembledSession, ReadEr
     Ok(AssembledSession { session_id, entries })
 }
 
-fn read_stage(
+/// 读取一个 entry 的 [`EntryManifest`]：按 `manifest_locator` 定位到
+/// `manifest_block` 内的偏移，惰性解压该 block、切片、msgpack 解码。
+fn read_entry_manifest(
     conn: &Connection,
     entry_id: &str,
-    stage: &str,
-    attempt_index: i64,
-    block_cache: &mut HashMap<i64, Vec<u8>>,
-) -> Result<Value, ReadError> {
-    let skeleton_hash: Vec<u8> = conn.query_row(
-        "SELECT skeleton_hash FROM manifest_stage WHERE entry_id = ?1 AND stage = ?2 AND attempt_index = ?3",
-        rusqlite::params![entry_id, stage, attempt_index],
-        |row| row.get(0),
-    )?;
-    let skeleton = read_unit_value(conn, &skeleton_hash, block_cache)?;
+    caches: &mut BlockCaches,
+) -> Result<EntryManifest, ReadError> {
+    let (block_id, offset, length): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT block_id, offset, length FROM manifest_locator WHERE entry_id = ?1",
+            [entry_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| ReadError::MissingManifestLocator {
+            entry_id: entry_id.to_string(),
+        })?;
 
-    let ref_rows: Vec<(String, i64, Vec<u8>, Option<Vec<u8>>)> = {
-        let mut stmt = conn.prepare(
-            "SELECT array_key, ref_index, unit_hash, overlay_msgpack FROM manifest_ref WHERE entry_id = ?1 AND stage = ?2 AND attempt_index = ?3 ORDER BY array_key, ref_index",
-        )?;
-        stmt.query_map(
-            rusqlite::params![entry_id, stage, attempt_index],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?
-        .collect::<Result<Vec<_>, _>>()?
-    };
+    let block_bytes = get_or_decompress(
+        &mut caches.manifest_blocks,
+        conn,
+        "manifest_block",
+        block_id,
+    )?;
+    let start = offset as usize;
+    let end = start + length as usize;
+    let slice = &block_bytes[start..end];
+    rmp_serde::from_slice(slice).map_err(ReadError::ManifestDecode)
+}
+
+/// 把一个 [`crate::coldunit::manifest_model::ManifestStageEntry`] 重建回
+/// 完整 stage payload：按 skeleton_obj_id 取干净骨架，按每个 ref 的
+/// obj_id 取干净单元 + overlay 贴回，再按 array_key 分组喂给
+/// `rebuild_from_skeleton`；若该 (entry, attempt_index) 有 sse_locator
+/// 记录，一并解出 sse 事件列。
+fn rebuild_stage_payload(
+    conn: &Connection,
+    entry_id: &str,
+    manifest_stage: &crate::coldunit::manifest_model::ManifestStageEntry,
+    caches: &mut BlockCaches,
+) -> Result<Value, ReadError> {
+    let skeleton = read_object_value(conn, manifest_stage.skeleton_obj_id, caches)?;
 
     let mut units_by_key: HashMap<String, Vec<(i64, Value)>> = HashMap::new();
-    for (array_key, ref_index, unit_hash, overlay_bytes) in ref_rows {
-        let clean_value = read_unit_value(conn, &unit_hash, block_cache)?;
-        let value = match overlay_bytes {
+    for r in &manifest_stage.refs {
+        let clean_value = read_object_value(conn, r.obj_id, caches)?;
+        let value = match &r.overlay {
             None => clean_value,
-            Some(bytes) => {
-                let overlay: VolatileOverlay =
-                    rmp_serde::from_slice(&bytes).map_err(ReadError::OverlayDecode)?;
-                apply_overlay(&clean_value, &overlay).map_err(|source| ReadError::OverlayApply {
+            Some(overlay) => {
+                apply_overlay(&clean_value, overlay).map_err(|source| ReadError::OverlayApply {
                     entry_id: entry_id.to_string(),
-                    stage: stage.to_string(),
+                    stage: manifest_stage.stage.clone(),
                     source,
                 })?
             }
         };
         units_by_key
-            .entry(array_key)
+            .entry(r.array_key.clone())
             .or_default()
-            .push((ref_index, value));
+            .push((r.ref_index, value));
     }
     let units_by_key: HashMap<String, Vec<Value>> = units_by_key
         .into_iter()
@@ -198,37 +245,43 @@ fn read_stage(
         })
         .collect();
 
-    // sse 事件：查 sse_event 表按 pointer（约定固定为 "/sseEvents"，因为
-    // Phase 2 目前只支持每个 (entry, attempt) 至多一处 sseEvents，见
-    // writer.rs `MultipleSseOccurrencesUnsupported`）重建。
-    let sse_by_pointer = read_sse_events_for_stage(conn, entry_id, attempt_index, block_cache)?;
+    let sse_by_pointer =
+        read_sse_events_for_stage(conn, entry_id, manifest_stage.attempt_index, caches)?;
 
     Ok(rebuild_from_skeleton(&skeleton, &units_by_key, &sse_by_pointer))
 }
 
+/// 读取一个 (entry_id, attempt_index) 对应的 sse 事件列（若存在）：按
+/// `sse_locator` 定位到 `sse_block` 内的偏移，惰性解压、切片、msgpack
+/// 解码，再把 obj_id/内联字节形式的 raw 还原成字符串。
 fn read_sse_events_for_stage(
     conn: &Connection,
     entry_id: &str,
     attempt_index: i64,
-    block_cache: &mut HashMap<i64, Vec<u8>>,
+    caches: &mut BlockCaches,
 ) -> Result<HashMap<String, Vec<Value>>, ReadError> {
-    let rows: Vec<(i64, Option<i64>, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)> = {
-        let mut stmt = conn.prepare(
-            "SELECT seq, offset_ms, type_id, raw_hash, raw_inline, extra_json FROM sse_event WHERE entry_id = ?1 AND attempt_index = ?2 ORDER BY seq",
-        )?;
-        stmt.query_map(rusqlite::params![entry_id, attempt_index], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+    let locator: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT block_id, offset, length FROM sse_locator WHERE entry_id = ?1 AND attempt_index = ?2",
+            rusqlite::params![entry_id, attempt_index],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok();
+
+    let Some((block_id, offset, length)) = locator else {
+        return Ok(HashMap::new());
     };
 
-    if rows.is_empty() {
-        return Ok(HashMap::new());
-    }
+    let block_bytes = get_or_decompress(&mut caches.sse_blocks, conn, "sse_block", block_id)?;
+    let start = offset as usize;
+    let end = start + length as usize;
+    let slice = &block_bytes[start..end];
+    let entry_sse: crate::coldunit::manifest_model::EntrySseEvents =
+        rmp_serde::from_slice(slice).map_err(ReadError::ManifestDecode)?;
 
-    let mut columns = Vec::new();
-    for (seq, offset_ms, type_id, raw_hash, raw_inline, extra_json) in rows {
-        let type_name = match type_id {
+    let mut columns = Vec::with_capacity(entry_sse.events.len());
+    for event in &entry_sse.events {
+        let type_name = match event.type_id {
             None => None,
             Some(id) => {
                 let name: String = conn.query_row(
@@ -239,21 +292,21 @@ fn read_sse_events_for_stage(
                 Some(name)
             }
         };
-        let raw = if let Some(inline) = raw_inline {
-            Some(String::from_utf8_lossy(&inline).into_owned())
-        } else if let Some(hash) = raw_hash {
-            let value = read_unit_value(conn, &hash, block_cache)?;
+        let raw = if let Some(inline) = &event.raw_inline {
+            Some(String::from_utf8_lossy(inline).into_owned())
+        } else if let Some(obj_id) = event.raw_obj_id {
+            let value = read_object_value(conn, obj_id, caches)?;
             value.as_str().map(|s| s.to_string())
         } else {
             None
         };
-        let extra = match extra_json {
+        let extra = match &event.extra_json {
             None => serde_json::Map::new(),
-            Some(json_str) => serde_json::from_str(&json_str).unwrap_or_default(),
+            Some(json_str) => serde_json::from_str(json_str).unwrap_or_default(),
         };
-        columns.push(crate::sse::SseEventColumnar {
-            seq,
-            offset_ms,
+        columns.push(SseEventColumnar {
+            seq: event.seq,
+            offset_ms: event.offset_ms,
             type_name,
             raw,
             extra,
@@ -266,84 +319,41 @@ fn read_sse_events_for_stage(
     Ok(map)
 }
 
-fn read_aux(
-    conn: &Connection,
-    entry_id: &str,
-    block_cache: &mut HashMap<i64, Vec<u8>>,
-) -> Result<Vec<crate::model::AuxFacet>, ReadError> {
-    let rows: Vec<(String, Vec<u8>)> = {
-        let mut stmt =
-            conn.prepare("SELECT source, aux_hash FROM manifest_aux WHERE entry_id = ?1 ORDER BY source")?;
-        stmt.query_map([entry_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut out = Vec::new();
-    for (source, hash) in rows {
-        let value = read_unit_value(conn, &hash, block_cache)?;
-        let text = value.as_str().unwrap_or_default().to_string();
-        out.push(crate::model::AuxFacet { source, text });
-    }
-    Ok(out)
-}
-
-/// 按哈希从 `object_index` 定位、从对应 `object_block` 惰性解压出该对象
-/// 的 canonical msgpack 字节，再解码回 `serde_json::Value`。`block_cache`
-/// 避免同一 block 被反复解压（校验/读取场景下同一 block 常被多个对象
-/// 引用）。
-fn read_unit_value(
-    conn: &Connection,
-    hash: &[u8],
-    block_cache: &mut HashMap<i64, Vec<u8>>,
-) -> Result<Value, ReadError> {
+/// 按 `obj_id` 从 `object_index` 定位、从对应 `object_block` 惰性解压出
+/// 该对象的 canonical msgpack 字节，再解码回 `serde_json::Value`。
+fn read_object_value(conn: &Connection, obj_id: i64, caches: &mut BlockCaches) -> Result<Value, ReadError> {
     let (block_id, offset, length): (i64, i64, i64) = conn
         .query_row(
-            "SELECT block_id, offset, length FROM object_index WHERE hash = ?1",
-            [hash],
+            "SELECT block_id, offset, length FROM object_index WHERE obj_id = ?1",
+            [obj_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| ReadError::MissingObject {
-            hash: hex::encode(hash),
-        })?;
+        .map_err(|_| ReadError::MissingObject { obj_id })?;
 
-    let block_bytes = if let Some(cached) = block_cache.get(&block_id) {
-        cached
-    } else {
-        let compressed: Vec<u8> = conn.query_row(
-            "SELECT zstd_blob FROM object_block WHERE block_id = ?1",
-            [block_id],
-            |row| row.get(0),
-        )?;
-        let decompressed = decompress_block(&compressed)?;
-        block_cache.insert(block_id, decompressed);
-        block_cache.get(&block_id).unwrap()
-    };
-
+    let block_bytes = get_or_decompress(&mut caches.object_blocks, conn, "object_block", block_id)?;
     let start = offset as usize;
     let end = start + length as usize;
     let slice = &block_bytes[start..end];
     rmp_serde::from_slice(slice).map_err(ReadError::UnitDecode)
 }
 
-/// 与 [`ContentHash`] 的关联：本模块内部用 `Vec<u8>` 传递哈希（sqlite BLOB
-/// 列的自然类型），这里保留一个类型别名式的说明，避免误以为哈希类型不
-/// 匹配——两者字节内容完全一致，只是所有权形式不同。
-#[allow(dead_code)]
-fn _type_hint(_: ContentHash) {}
-
-/// 极简 hex 编码（供错误信息展示哈希，不引入额外依赖——`sha2`/`rusqlite`
-/// 均未提供现成 hex 工具，标准库手写足够）。
-mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        use std::fmt::Write;
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            let _ = write!(s, "{b:02x}");
-        }
-        s
+/// 通用「按 block_id 惰性解压 + 缓存」辅助函数，供
+/// `object_block`/`manifest_block`/`sse_block` 三类块共用同一套缓存逻辑
+/// （各自独立的 cache map，因为三者的 block_id 各自从 1 自增、互不相干）。
+fn get_or_decompress<'a>(
+    cache: &'a mut HashMap<i64, Vec<u8>>,
+    conn: &Connection,
+    table: &str,
+    block_id: i64,
+) -> Result<&'a Vec<u8>, ReadError> {
+    if !cache.contains_key(&block_id) {
+        let compressed: Vec<u8> = conn.query_row(
+            &format!("SELECT zstd_blob FROM {table} WHERE block_id = ?1"),
+            [block_id],
+            |row| row.get(0),
+        )?;
+        let decompressed = decompress_block(&compressed)?;
+        cache.insert(block_id, decompressed);
     }
+    Ok(cache.get(&block_id).unwrap())
 }
-
-// UnitKind 在本模块虽未直接使用，但保留 import 供文档链接/未来扩展引用，
-// 若编译器告警未使用，视告警结果决定是否移除（Phase 2 首次实现阶段先保留）。
-#[allow(unused_imports)]
-use UnitKind as _UnitKindReExportForDocs;

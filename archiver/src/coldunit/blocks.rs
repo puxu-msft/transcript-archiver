@@ -155,7 +155,7 @@ impl BlockBuffers {
     }
 }
 
-/// 追踪已写入（含尚未 flush）对象的定位：`hash -> 定位信息`。
+/// 追踪已写入（含尚未 flush）对象的定位：`hash -> (obj_id, 定位信息)`。
 ///
 /// 区分两种状态：
 /// - 已 flush（落盘）：[`ObjectLocation::Flushed`]，指向真实的
@@ -168,36 +168,52 @@ pub enum ObjectLocation {
     Buffered { kind: UnitKind, offset: u64, length: u64 },
 }
 
-/// object pool 的去重表：`hash -> ObjectLocation`。
+/// object pool 的去重表：`hash -> (obj_id, ObjectLocation)`。
 ///
-/// 只存定位元数据（哈希 32 字节 + 定位信息几十字节），不常驻已压缩或
-/// 未压缩的完整对象内容（那些数据落在 [`KindBuffer`] 的缓冲区或已落盘的
-/// `object_block` 里）——因此这张表本身的内存占用 ≈ 唯一对象数 ×
-/// 定长元数据，PoC 实测唯一对象数千级，元数据几十字节，内存量级可忽略
-/// （NFR2）。用 `HashMap` 实现 O(1) 插入/查找，避免 O(N²) 退化。
+/// **v2 新增 `obj_id` 整数代理键**（plan.md §5.1 v2 决策 a）：每个唯一
+/// 对象在首次插入时分配一个从 1 开始自增的整数 id，`manifest_block`/
+/// `sse_block` 内的引用列表一律用这个 4-8 字节整数而不是 32 字节原始
+/// hash——定长小整数比变长哈希更利于 zstd 在块内识别重复模式，也直接
+/// 缩小了引用本身的体积。
+///
+/// 只存定位元数据（哈希 32 字节 + obj_id 8 字节 + 定位信息几十字节），
+/// 不常驻已压缩或未压缩的完整对象内容（那些数据落在 [`KindBuffer`] 的
+/// 缓冲区或已落盘的 `object_block` 里）——因此这张表本身的内存占用 ≈
+/// 唯一对象数 × 定长元数据，PoC 实测唯一对象数千级，元数据几十字节，
+/// 内存量级可忽略（NFR2）。用 `HashMap` 实现 O(1) 插入/查找，避免
+/// O(N²) 退化。
 pub struct DedupTable {
-    locations: HashMap<ContentHash, ObjectLocation>,
+    locations: HashMap<ContentHash, (i64, ObjectLocation)>,
+    next_obj_id: i64,
 }
 
 impl DedupTable {
     pub fn new() -> Self {
         Self {
             locations: HashMap::new(),
+            next_obj_id: 1,
         }
     }
 
-    pub fn get(&self, hash: &ContentHash) -> Option<ObjectLocation> {
+    pub fn get(&self, hash: &ContentHash) -> Option<(i64, ObjectLocation)> {
         self.locations.get(hash).copied()
     }
 
-    pub fn insert(&mut self, hash: ContentHash, location: ObjectLocation) {
-        self.locations.insert(hash, location);
+    /// 插入一个此前未出现过的哈希，分配新的 `obj_id` 并返回。
+    pub fn insert_new(&mut self, hash: ContentHash, location: ObjectLocation) -> i64 {
+        let obj_id = self.next_obj_id;
+        self.next_obj_id += 1;
+        self.locations.insert(hash, (obj_id, location));
+        obj_id
     }
 
     /// 把某个哈希的定位从「缓冲区内」更新为「已 flush」（block flush 完成
-    /// 后调用）。
+    /// 后调用），`obj_id` 保持不变。
     pub fn mark_flushed(&mut self, hash: &ContentHash, locator: BlockLocator) {
-        self.locations.insert(*hash, ObjectLocation::Flushed(locator));
+        if let Some((obj_id, _)) = self.locations.get(hash) {
+            let obj_id = *obj_id;
+            self.locations.insert(*hash, (obj_id, ObjectLocation::Flushed(locator)));
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -208,9 +224,9 @@ impl DedupTable {
         self.locations.is_empty()
     }
 
-    /// 遍历全部 `(hash, location)`——供 `coldunit::writer` 在收尾阶段
-    /// flush 剩余缓冲区、以及生成 `object_index` 落盘记录时使用。
-    pub fn iter(&self) -> impl Iterator<Item = (&ContentHash, &ObjectLocation)> {
+    /// 遍历全部 `(hash, obj_id, location)`——供 `coldunit::writer` 在收尾
+    /// 阶段 flush 剩余缓冲区、以及生成 `object_index` 落盘记录时使用。
+    pub fn iter(&self) -> impl Iterator<Item = (&ContentHash, &(i64, ObjectLocation))> {
         self.locations.iter()
     }
 }
@@ -276,7 +292,7 @@ mod tests {
     fn dedup_table_insert_and_get() {
         let mut table = DedupTable::new();
         let hash: ContentHash = [1u8; 32];
-        table.insert(
+        let obj_id = table.insert_new(
             hash,
             ObjectLocation::Buffered {
                 kind: UnitKind::Message,
@@ -284,11 +300,11 @@ mod tests {
                 length: 10,
             },
         );
+        assert_eq!(obj_id, 1);
         assert_eq!(table.len(), 1);
-        assert!(matches!(
-            table.get(&hash),
-            Some(ObjectLocation::Buffered { .. })
-        ));
+        let (got_id, location) = table.get(&hash).unwrap();
+        assert_eq!(got_id, 1);
+        assert!(matches!(location, ObjectLocation::Buffered { .. }));
 
         table.mark_flushed(
             &hash,
@@ -298,6 +314,17 @@ mod tests {
                 length: 10,
             },
         );
-        assert!(matches!(table.get(&hash), Some(ObjectLocation::Flushed(_))));
+        let (got_id_after, location_after) = table.get(&hash).unwrap();
+        assert_eq!(got_id_after, 1, "mark_flushed 不应改变 obj_id");
+        assert!(matches!(location_after, ObjectLocation::Flushed(_)));
+    }
+
+    #[test]
+    fn dedup_table_assigns_incrementing_obj_ids() {
+        let mut table = DedupTable::new();
+        let id1 = table.insert_new([1u8; 32], ObjectLocation::Buffered { kind: UnitKind::Message, offset: 0, length: 1 });
+        let id2 = table.insert_new([2u8; 32], ObjectLocation::Buffered { kind: UnitKind::Message, offset: 1, length: 1 });
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
     }
 }

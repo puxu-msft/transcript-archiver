@@ -148,6 +148,18 @@ archiver/
 
 ## 5. Phase 2 — 去重核 + 冷单元格式（核心）
 
+**状态：已完成（v2 架构，2026-07-15）**。cargo test 92 个非基准测试全绿。真实 top-3 session 基准（`1a1428a4`/`e6ffc6de`/`aca9db5c`，只读访问 `~/.local/share/copilot-api/history.db`）：
+
+| session | entries | 耗时 | 冷单元字节 | 压缩比(vs 现状磁盘 zstd blob) | 压缩比(vs 解压后逻辑字节) | VmHWM 增量 |
+|---|---|---|---|---|---|---|
+| 1a1428a4 | 1445 | 33.5s | 38.06MB | 18.14× | 118.97× | ~278MB |
+| e6ffc6de | 750 | 47.1s | 20.50MB | 39.82× | 232.94× | ~0MB（复用同进程） |
+| aca9db5c | 615 | 43.2s | 23.41MB | 30.67× | 186.10× | ~0MB |
+
+**整体（aggregate）压缩比 = 27.14×**（三 session 冷单元总字节 / 三 session 现状磁盘 zstd blob 总字节），达标 AC2 的 ≥20×（spec 已注明「对照 PoC 45.6× 留安全边际」，v2 冷单元的分块+lazy 访问设计相对 PoC 的「全池一次性 zstd」牺牲了部分压缩比换取 AC6 完整性校验/未来 O5 离线工具需要的按需解压能力，这个权衡在 §5.1 已记录）。AC5：单 session 耗时最长 47.1s，远低于 5 分钟上限；内存峰值增量最高 ~278MB，远低于 4GB 上限。碰撞数全部为 0（NFR1）。易失标记归一 A/B 定量对照：`1a1428a4` message kind 剥离前唯一对象数 4927 → 剥离后 3546，收益 **28.0%**，与 `fork-structure-findings.md` 剥离前后 cas 4765→3385（理论收益 ~29.0%）高度吻合，验证归一机制正确落地。
+
+详见本节下方「关键修正」记录的 v1→v2 演进过程与根因；下面的目标/设计描述已按 v2 更新。
+
 **目标**：实现 FR2 全部内容——message 级内容寻址去重（sha256 + 完整字节比对）、易失标记（cache_control/ephemeral）从哈希中剥离并无损归一、sse 列式、冷单元二进制容器（msgpack + zstd 分块）+ `format_version`。产出可独立解压验证的冷单元文件，但**尚不删源**。这是 D3/FR2/NFR1/NFR2 的核心落地，直接支撑 AC1（语义等价+边界 fixture）与 AC2（压缩比）。
 
 ### 5.1 冷单元容器格式设计（§6 明确「由 plan 定」的部分）
@@ -179,6 +191,12 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 > **决策（用户 2026-07-15 拍板,选项 1+3 组合）**:(a) `object_index` 加整数代理键 `obj_id`,ref/sse 用 4-8 字节整数而非 32 字节 hash;(b) 每个 entry 的 ref/stage 结构编码成 msgpack,累积分块 zstd 落 `manifest_block`(像 object_block 一样,DAG 重复被 zstd 折叠),`manifest_locator` 记 entry→块内偏移;(c) sse 事件列同法压进 `sse_block`;(d) 保留轻量 `manifest_entry` 标量表供审计。预估 294MB → ~20-25MB(≥20× 达标),且写入量骤减 AC5 耗时同步下降。
 
 **record-not-adopted（初版 flat manifest）**:`manifest_ref`/`sse_event` 未压缩关系行 + 每行存原始 hash——**不采纳**,理由如上(2.35×,95% 空间被引用行吃掉)。初版曾以「manifest 保持关系表形态供 sqlite3 CLI 直接审计」为由,但 D2 已定不需在线查询,可审计性让位 AC2 硬指标;未来 O5 离线浏览工具按需解压 manifest 块即可(与对象池同等待遇)。
+
+> **v2 落地后发现并修复的两处性能缺陷（2026-07-15，实现阶段）**：
+> 1. **flush 时机的 O(N²) 全表扫描**：`flush_kind()`/`flush_object_kind()` 最初在每次 flush 时扫描整个 `DedupTable`（含 session 至今全部唯一对象）来找「这批缓冲区里有哪些对象」，flush 会随数据增长反复发生，导致总体退化为 O(唯一对象数²)（与 v1/v2 架构无关，是分块策略本身实现上的一个 bug）。修复：`KindBuffer`/`EntryBlockBuffer` 自己按追加顺序记录「这批次内出现过的哈希/键」，flush 时直接消费这个列表（O(本批次对象数)）。
+> 2. **flush 后已落盘对象的完整字节比对缓存设计缺陷（v2 新增，两轮修复）**：第一轮只缓存「最近一次」单个已解压 block，但一个 entry 内部会依次处理多种 `kind`（message/tool/headers/sse_raw/aux……），kind 切换时单槽缓存必然失效，导致同一批几个 block 被反复解压（真实数据上 700+ 条 entry 时单 session 慢了几分钟）；改为多槽缓存（按 `block_id` 缓存多个已解压 block，容量 8 槽，覆盖 `UnitKind` 全部变体，NFR2 内存有界）。第二轮发现多槽缓存的 `get_or_load` 返回 `Vec<u8>`（拥有所有权）导致**每次缓存命中都要 clone 一整个已解压 block**（最大 8MB）——调用方其实只需要其中几十到几百字节的切片，真实 entry 的 `client_request`/`effective_source`/`upstream_request` 三个 stage 各含上千个 message 引用、反复命中同一个已落盘 block，单 entry 仅这一处开销就到了 140ms+；改为返回借用（`&Vec<u8>`），调用方在返回值生命周期内直接切片，不产生额外分配。两轮修复后，真实 top-3 session 基准从 v2 初版的 529s（单 session）降到 33.5s。
+> 
+> 这两处修复均已落地并通过 92 个非基准测试 + 真实数据基准验证，不改变 v2 的表结构/接口设计，只是分块/缓存的内部实现细节。
 
 要点：
 - **`object_index`/`object_block` 的分块策略**：唯一单元先按 `kind`（message/tool/system_block/skeleton/aux）分组（同型聚簇，最大化 zstd 窗口内同构命中——README 里验证过的「首要手法」），组内按首次出现顺序追加进一个累积缓冲，缓冲达到阈值（默认 **8 MB** 未压缩，可配置）就整体 zstd 压缩落一个 `object_block` 行，缓冲清空重新累积。`object_index` 记录每个 hash 落在哪个 block、block 内的字节偏移与长度（block 内用 msgpack framing，逐条前缀长度或者顺序追加+记录 offset/length 均可，选**顺序追加 + offset/length 索引**，因为不需要块内再解析定位、避免自定义分隔符转义问题）。
