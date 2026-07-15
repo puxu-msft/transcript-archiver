@@ -1,0 +1,5 @@
+session        entries        L0    v2(列式+LDM)     dedup  v2/dedup
+e6ffc6de-df8f-     750   777.5MB         9.1MB (wlog=27)
+aca9db5c-19cc-     615   683.9MB        13.2MB (wlog=27)
+1a1428a4-9c8e-    1445   657.2MB        19.7MB (wlog=27)
+EXIT 0

@@ -22,7 +22,9 @@ _dc = zstd.ZstdDecompressor()
 dec = lambda b: _dc.decompress(b, max_output_size=512 * 1024 * 1024) if b[:4] == ZMAGIC else b
 
 # v2 参数 (tier2-archive.ts: SEAL_WINDOW_LOG=24, zstd L19 + LDM)
-V2_PARAMS = zstd.ZstdCompressionParameters.from_level(19, enable_ldm=True, window_log=24)
+# 可用 V2_WINDOW_LOG 环境变量覆盖窗口大小 (24=16MB 现状; 27=128MB, zstd --long) 做对照
+_WLOG = int(os.environ.get("V2_WINDOW_LOG", "24"))
+V2_PARAMS = zstd.ZstdCompressionParameters.from_level(19, enable_ldm=True, window_log=_WLOG)
 
 EXTRACT_KEYS = {"messages", "sse_events", "sseEvents"}
 
@@ -171,6 +173,10 @@ def main():
         ents = [r[0] for r in db.execute("SELECT id FROM entries_v2 WHERE session_id=? ORDER BY started_at", (sid,))]
         l0 = db.execute("SELECT COALESCE(SUM(LENGTH(blob_gz)),0) FROM entry_stages WHERE entry_id IN (SELECT id FROM entries_v2 WHERE session_id=?)", (sid,)).fetchone()[0]
         v2 = v2_seal(db, ents)
+        if os.environ.get("V2_ONLY"):
+            print(f"{sid[:14]} {len(ents):>7} {human(l0):>9} {human(v2):>13} {'(wlog=%d)'%_WLOG:>9}")
+            sys.stdout.flush()
+            continue
         dd, nu = dedup_seal(db, ents)
         print(f"{sid[:14]} {len(ents):>7} {human(l0):>9} {human(v2):>13} {human(dd):>9} {v2/max(dd,1):>8.2f}x")
         sys.stdout.flush()
