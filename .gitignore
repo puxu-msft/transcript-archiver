@@ -1,0 +1,5 @@
+exp/.venv/
+exp/__pycache__/
+exp/uv.lock
+__pycache__/
+*.pyc
