@@ -1,6 +1,6 @@
 # copilot-api history.db 归档压缩器 — 实施计划（Plan）
 
-- 状态：**Reviewed**（GPT reviewer 对抗性复核后修订：blocker〔Phase 3 排除跨层分裂 session〕+ 4 major〔VACUUM 增量优先、AC5 端到端复核、Phase 4 真流式解压、验证/写顺序〕+ minor 已处理）
+- 状态：**Accepted**（2026-07-15 用户定稿；经 GPT reviewer 对抗性复核修订 blocker+4major+minor；NFR3「已落持久存储」定为本机 fsync+可重读校验、不含异地备份）
 - 依据规格：`docs/archiver/spec.md`（Accepted）
 - 依据实测：`exp/report/head2head-findings.md`、`exp/report/fork-structure-findings.md`、`exp/analyze.py`/`head2head.py`/`fork_structure.py`/`probe_msgblob.py`
 - 依据源码：`copilot-api-js/src/lib/history/`（尤其 `sqlite/schema.ts`、`sqlite/serialize.ts`、`sqlite/tier2-archive.ts`、`sqlite/tier1-migrate.ts`、`sqlite/tier1-compact.ts`、`sqlite/write.ts`、`normalize-message.ts`）
