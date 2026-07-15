@@ -257,9 +257,17 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 ## 6. Phase 3 — 强制校验闸门 + 删源四闸门 + GC + VACUUM
 
+**状态：已完成**（2026-07-15，实现见 `archiver/src/{session_select,verify,delete,cli}.rs` + `archiver/tests/{session_select_test,session_select_exclude_split_test,dry_run_test,verify_gate_test,delete_pipeline_test,vacuum_lock_test}.rs`；全部测试通过 `cargo test`，共 101 个测试全绿）。
+
 **目标**：落地 FR4（强制无损校验，不可关闭）+ FR5（安全移除+空间回收）的完整删除流水线：dry-run → 强制校验 → 显式确认 → 冷单元已持久化，四闸门俱全才真正删源；删源后处理 `msg_blob` 孤儿 GC、`response_sessions` 处置、事务内级联删除、VACUUM。
 
 **涉及文件**：`src/verify.rs`（补齐为「删除前必过」的强制闸门，不提供绕过开关）、`src/delete.rs`、`src/session_select.rs`（FR3 冷却谓词 + session-atomic 选择，镜像 `coldSessionAtomicIds` 语义）、`src/cli.rs`（接入 `dry-run`/`archive --confirm` 子命令）。
+
+**实现要点（供 Phase 4/5 参照）**：
+- `session_select.rs` 的跨层排除用一次 SQL（`GROUP BY ... HAVING ...` + 三个 `NOT EXISTS`）在 HOT 侧一次性排除任何在 ATTACH 的 TIER-1 `archive.db` 的 `entries_v2`/`tier1_locator`/`tier2_manifest` 三张表仍有残留的 session；`tier2_manifest` 是 TIER-2 的权威索引表（`tier2-seal.ts` 写入 `archive-t2-*.db` 时会在同一 `archive.db` 事务内写这张索引），因此排除判定不需要直接扫描/打开 TIER-2 seal 文件本身，只需 ATTACH 一次 `archive.db`。
+- `verify.rs` 把原先散落在 `tests/coldunit_roundtrip_test.rs` 里的地面真值组装函数（`entry_to_canonical_value`/`assembled_to_canonical_value`）收编为生产代码的公开函数，新增 `verify_cold_unit_against_source` 做**流式**逐 entry 全字段比对（用 `read_cold_unit_entries` 迭代器，内存有界），供 `delete_session` 内部无条件调用，不提供任何绕过参数。
+- `delete.rs` 的四闸门顺序：显式确认（最先，最便宜）→ 强制校验（重新跑一遍，不信任「之前跑过」的声明）→ 冷单元持久化可重读校验（`assert_cold_unit_durable`：用全新连接重新打开冷单元、重新计数）→ 事务内级联删除 + msg_blob 孤儿 GC（复用 `GC_ORPHAN_MSG_BLOB_SQL` 同款「全库 NOT EXISTS 扫描」语义）+ `response_sessions` 清理（采纳「直接清理」而非「记录不清理」）。空间回收拆成独立函数：`incremental_reclaim`（默认路径）与 `full_vacuum_with_disk_check`（运维兜底，含磁盘余量前置检查，用新增依赖 `fs4` 查询可用空间）。R1 并发写锁检测通过识别 `rusqlite::ffi::ErrorCode::DatabaseBusy/DatabaseLocked` 实现，不依赖任何 OS 级 flock（评估过 `nix`/`fs4` 的文件锁 API 后，选择更贴合 SQLite 语义的连接级错误识别，减少依赖面）。
+- 新增依赖：`fs4 = "1.1.0"`（磁盘空间查询，供全量 VACUUM 前置检查）。
 
 **TDD 步骤**：
 1. `tests/session_select_test.rs`：构造含「部分冷却+部分未冷却」的 fixture session，断言冷却谓词只挑 `MAX(started_at) < cutoff` 且无活动的 session，且是 **session-atomic**（一个 session 的 entry 要么全选要么全不选，镜像 `coldSessionAtomicIds` 的「一个 session 集齐再判断是否够 batch」逻辑）。
