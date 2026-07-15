@@ -156,25 +156,36 @@ archiver/
 - 与 TS 既有 tier-1/tier-2 seal 精神一致（复用「SQLite 做壳、blob 列做重payload」的成熟模式），拿到事务性、崩溃安全（fsync 语义）、随手可查（`sqlite3` CLI 直接能看 meta/索引表）等免费能力，符合 battle-tested-over-hand-rolled。
 - 已经在依赖 `rusqlite`（读源库），复用同一套连接代码降低维护面。
 
-冷单元内部表设计：
+冷单元内部表设计（**v2,Phase 2 实测修正——见下方「关键修正」**）：
 
 ```
-cold_meta(k TEXT PRIMARY KEY, v TEXT)          -- format_version、session_id、created_at、source_tier(hot/tier1/tier2)、object_count、block_count 等
-object_block(block_id INTEGER PRIMARY KEY, kind TEXT, zstd_blob BLOB)   -- 见下方分块策略
-object_index(hash BLOB PRIMARY KEY, kind TEXT, block_id INTEGER, offset INTEGER, length INTEGER)  -- 定位到 block 内的 NDJSON/msgpack-frame 偏移
-manifest_entry(entry_id TEXT PRIMARY KEY, session_id TEXT, started_at INTEGER, ended_at INTEGER, model TEXT, status TEXT, source_tier TEXT, ...)  -- 镜像 entries_v2 关键标量，供审计/人工核对，不是查询索引（D2 不需要在线查询）
-manifest_stage(entry_id TEXT, stage TEXT, attempt_index INTEGER, skeleton_hash BLOB, created_at INTEGER, PRIMARY KEY(entry_id, stage, attempt_index))
-manifest_ref(entry_id TEXT, stage TEXT, attempt_index INTEGER, array_key TEXT, ref_index INTEGER, unit_hash BLOB, overlay_msgpack BLOB NULL, PRIMARY KEY(entry_id, stage, attempt_index, array_key, ref_index))
+cold_meta(k TEXT PRIMARY KEY, v TEXT)          -- format_version、session_id、created_at、source_tier、object_count、block_count 等
+object_block(block_id INTEGER PRIMARY KEY, kind TEXT, zstd_blob BLOB)   -- 唯一对象池,zstd 分块,见分块策略
+object_index(obj_id INTEGER PRIMARY KEY, hash BLOB UNIQUE, kind TEXT, block_id INTEGER, offset INTEGER, length INTEGER)
+                                               -- obj_id 整数代理键；ref/sse 用它而非 32 字节 hash
+manifest_entry(entry_id TEXT PRIMARY KEY, session_id TEXT, started_at INTEGER, ended_at INTEGER, model TEXT, status TEXT, source_tier TEXT, ...)
+                                               -- 轻量标量关系表(~session entry 数行),供审计/人工核对,保留
+manifest_block(block_id INTEGER PRIMARY KEY, zstd_blob BLOB)   -- entry 的 ref/stage 结构编码成 msgpack+zstd 分块
+manifest_locator(entry_id TEXT PRIMARY KEY, block_id INTEGER, offset INTEGER, length INTEGER)  -- entry → manifest_block 内偏移
+sse_block(block_id INTEGER PRIMARY KEY, zstd_blob BLOB)        -- sse 事件列(offset_ms/type_id/raw obj_id)编码成 msgpack+zstd 分块
+sse_locator(entry_id TEXT, attempt_index INTEGER, block_id INTEGER, offset INTEGER, length INTEGER, PRIMARY KEY(entry_id, attempt_index))
 sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
-sse_event(entry_id TEXT, attempt_index INTEGER, seq INTEGER, offset_ms INTEGER, type_id INTEGER, raw_hash BLOB NULL, raw_inline BLOB NULL, PRIMARY KEY(entry_id, attempt_index, seq))
 ```
+
+> **关键修正（Phase 2 实测发现,2026-07-15）**:初版设计把 `manifest_ref`（每条 message/tool 引用一行）与 `sse_event`（每个 sse 事件一行）存成**未压缩关系行**。真实 1445-entry session 实测:对象池(去重后)仅 13.9MB（**326× 坍缩,去重核完全正确**）,但 `manifest_ref` 膨胀到 **128.8 万行**、`sse_event` 34.6 万行,两表未压缩、且每行存 32 字节原始 hash,合计 ~135MB,吃掉 294MB 冷单元的 95%,整体压缩比只有 **2.35×**（AC2 要 ≥20×,严重不达标）。
+>
+> **根因**:引用列表本身就是高度重复的 DAG——entry N 的 ref 列表 ≈ entry N−1 的列表 + 少量增量。把它平铺成 128 万行,等于把去重核刚消除的 O(N²) 副本以「引用行」形式又存了回来。**故引用/事件结构必须像对象池一样分块压缩,不能平铺关系行。**
+>
+> **决策（用户 2026-07-15 拍板,选项 1+3 组合）**:(a) `object_index` 加整数代理键 `obj_id`,ref/sse 用 4-8 字节整数而非 32 字节 hash;(b) 每个 entry 的 ref/stage 结构编码成 msgpack,累积分块 zstd 落 `manifest_block`(像 object_block 一样,DAG 重复被 zstd 折叠),`manifest_locator` 记 entry→块内偏移;(c) sse 事件列同法压进 `sse_block`;(d) 保留轻量 `manifest_entry` 标量表供审计。预估 294MB → ~20-25MB(≥20× 达标),且写入量骤减 AC5 耗时同步下降。
+
+**record-not-adopted（初版 flat manifest）**:`manifest_ref`/`sse_event` 未压缩关系行 + 每行存原始 hash——**不采纳**,理由如上(2.35×,95% 空间被引用行吃掉)。初版曾以「manifest 保持关系表形态供 sqlite3 CLI 直接审计」为由,但 D2 已定不需在线查询,可审计性让位 AC2 硬指标;未来 O5 离线浏览工具按需解压 manifest 块即可(与对象池同等待遇)。
 
 要点：
 - **`object_index`/`object_block` 的分块策略**：唯一单元先按 `kind`（message/tool/system_block/skeleton/aux）分组（同型聚簇，最大化 zstd 窗口内同构命中——README 里验证过的「首要手法」），组内按首次出现顺序追加进一个累积缓冲，缓冲达到阈值（默认 **8 MB** 未压缩，可配置）就整体 zstd 压缩落一个 `object_block` 行，缓冲清空重新累积。`object_index` 记录每个 hash 落在哪个 block、block 内的字节偏移与长度（block 内用 msgpack framing，逐条前缀长度或者顺序追加+记录 offset/length 均可，选**顺序追加 + offset/length 索引**，因为不需要块内再解析定位、避免自定义分隔符转义问题）。
   - 为什么不是「每 session 全体唯一对象拼一起整体一次 zstd」（PoC `analyze.py` 的 `units_msgpack_zstd` 做法，压缩比最高）：那样任何单个对象的读取都要解压整个池，对 AC6「完整性校验命令」和未来 O5 离线浏览工具不友好；D2 虽然不要求在线读回，但**审计/校验/未来离线工具**仍需要「按需只读一部分」的能力，不能为了多挤 1 位压缩比牺牲这个。
   - 为什么不是「每对象单独 zstd」（最大惰性粒度）：小对象（消息体常几 KB）单独压缩会因为 zstd 帧头开销 + 失去跨对象重复匹配，显著拉低压缩比（这正是 README 里否定的「一把 JSON 压到底」反面——这里是反面的反面：压太细）。
   - 分块（block）策略是两者之间的折中：同型聚簇 + 有界分块（默认 8MB，NFR2 内存有界的直接体现——单 block 内存峰值 = 未压缩阈值 + zstd 编码器状态，与 session 总大小无关）。**已记录 record-not-adopted**：「全池整体一次性 zstd」和「逐对象 zstd」两个方案，理由如上。
-- **manifest_ref 的 overlay 机制**（易失标记无损归一，FR2 要点）：去重判等前，先对 message/tool/system_block 递归剥离 `cache_control`/`ephemeral`（镜像 `normalize-message.ts::VOLATILE_KEYS` 的键集合，但我们的版本是**无损**的——剥离下来的 `(json_pointer_path, value)` 列表不丢弃，而是记进该 ref 位置的 `overlay_msgpack`，未含易失字段时该列为空节省空间）。重建时：先按 `unit_hash` 从 object pool 取出「干净」单元，再按 `overlay_msgpack` 把剥离的字段按路径贴回，得到与源字节 canonical 等价的原始单元。
+- **易失标记归一的 overlay 机制**（FR2 要点,现随 ref 结构一起进 `manifest_block`）：去重判等前，先对 message/tool/system_block 递归剥离 `cache_control`/`ephemeral`（镜像 `normalize-message.ts::VOLATILE_KEYS` 的键集合，但我们的版本是**无损**的——剥离下来的 `(json_pointer_path, value)` 列表不丢弃，而是作为该 ref 的 overlay 随 ref（`obj_id` + overlay）一起编码进 entry 的 `manifest_block`，未含易失字段时 overlay 为空节省空间）。重建时：按 `obj_id` 从 object pool 取「干净」单元，再按 overlay 把剥离字段按路径贴回，得到与源字节 canonical 等价的原始单元。
   - 剥离键集合：**沿用** `normalize-message.ts` 的 `VOLATILE_KEYS = {cache_control, ephemeral}`（有源码依据、有实测 30% 收益佐证），Phase 2 实现前需要在真实 fixture 上跑一遍确认没有遗漏的同类易失字段（若发现新的漂移字段，在实现里加一条注释说明依据，不要无根据扩大剥离集合）。
   - **不对 aux（`req_aux` 的 rewrites/headers）做易失标记剥离**（spec 未提及 aux 有类似漂移问题，PoC 也未观测到）；但 aux 内容本身可能跨请求重复（同一份 rewrite 快照），**决定纳入同一套内容寻址去重**（作为 `kind="aux"` 的一等去重单元），因为 spec §FR2「aux 作为一等结构保留」没有明确排除去重，且 against-YAGNI 要求不要因为 spec 没写全就假设「不值得」。这是本计划的一个实现级扩展，记录在此供 reviewer 核对是否与 spec 意图一致（**非 gating**，如与用户理解有出入，请在评审时提出，成本是多一个 `kind`，风险很低）。
 - **sse 事件**：`type` 走字典表 `sse_type_dict`；`raw`（上游原始值，可能重复，如 keepalive 心跳的 raw 帧近乎恒定）走**同一套 object pool**（`raw_hash` 指向 object_index，`kind="sse_raw"`），而不是内联在 `sse_event` 行里——因为 README 已指出 keepalive/ping 等高频同型 raw 帧字典化/去重近乎免费，直接复用已有去重设施优于另建一套列式编码。极小 raw（如空/null）可以走 `raw_inline` 跳过 object pool 的索引开销（阈值可配置，如 <32 字节直接内联）。
