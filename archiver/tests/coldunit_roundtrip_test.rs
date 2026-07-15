@@ -23,9 +23,9 @@ use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::hot::{list_entry_ids, read_entry};
 use archiver::ledger::SourceTier;
 use archiver::model::Entry;
-use archiver::verify::canonical_eq;
+use archiver::verify::{assembled_to_canonical_value, canonical_eq, entry_to_canonical_value};
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::json;
 
 fn fixture_conn(name: &str) -> Connection {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -47,86 +47,11 @@ fn group_entries_by_session(conn: &Connection) -> HashMap<String, Vec<Entry>> {
     by_session
 }
 
-/// 把源 `Entry` 的**全部字段**（scalars + head_payload + stages + aux）
-/// 序列化成一份独立的 canonical `Value`，作为地面真值。
-///
-/// 刻意**不**复用 `write_cold_unit`/`read_cold_unit` 内部的任何数据结构
-/// 或转换逻辑——这是本测试作为「独立地面真值」而非「同源互验」的关键：
-/// 只依赖 `Entry` 自身的公开字段与 `serde_json::json!` 宏，与被测代码
-/// 的实现细节（`EntryManifest`/`ManifestStageEntry` 等）完全解耦。
-fn entry_to_canonical_value(entry: &Entry) -> Value {
-    let mut stages: Vec<Value> = entry
-        .stages
-        .iter()
-        .map(|s| {
-            json!({
-                "stage": s.stage,
-                "attempt_index": s.attempt_index,
-                "payload": s.payload,
-            })
-        })
-        .collect();
-    // stage 顺序不是语义（源里的顺序取决于 sqlite 查询排序，冷单元重建
-    // 顺序取决于 manifest 里的顺序），按 (stage, attempt_index) 排序后
-    // 再比较，避免顺序差异造成假失败。
-    stages.sort_by(|a, b| {
-        (a["stage"].as_str(), a["attempt_index"].as_i64())
-            .cmp(&(b["stage"].as_str(), b["attempt_index"].as_i64()))
-    });
-
-    let mut aux: Vec<Value> = entry
-        .aux
-        .iter()
-        .map(|a| json!({"source": a.source, "text": a.text}))
-        .collect();
-    aux.sort_by(|a, b| a["source"].as_str().cmp(&b["source"].as_str()));
-
-    json!({
-        "id": entry.id,
-        "session_id": entry.session_id,
-        "scalars": Value::Object(entry.scalars.clone()),
-        "head_payload": entry.head_payload,
-        "stages": stages,
-        "aux": aux,
-    })
-}
-
-/// 把冷单元读回的 `AssembledEntry` 的**全部字段**序列化成一份独立的
-/// canonical `Value`，字段集合、排序规则与 [`entry_to_canonical_value`]
-/// 严格对称，确保两者可直接 canonical 比较。
-fn assembled_to_canonical_value(entry: &AssembledEntry) -> Value {
-    let mut stages: Vec<Value> = entry
-        .stages
-        .iter()
-        .map(|s| {
-            json!({
-                "stage": s.stage,
-                "attempt_index": s.attempt_index,
-                "payload": s.payload,
-            })
-        })
-        .collect();
-    stages.sort_by(|a, b| {
-        (a["stage"].as_str(), a["attempt_index"].as_i64())
-            .cmp(&(b["stage"].as_str(), b["attempt_index"].as_i64()))
-    });
-
-    let mut aux: Vec<Value> = entry
-        .aux
-        .iter()
-        .map(|a| json!({"source": a.source, "text": a.text}))
-        .collect();
-    aux.sort_by(|a, b| a["source"].as_str().cmp(&b["source"].as_str()));
-
-    json!({
-        "id": entry.entry_id,
-        "session_id": entry.session_id,
-        "scalars": Value::Object(entry.scalars.clone()),
-        "head_payload": entry.head_payload,
-        "stages": stages,
-        "aux": aux,
-    })
-}
+// `entry_to_canonical_value`/`assembled_to_canonical_value` 现由
+// `archiver::verify` 提供（Phase 3 把这套地面真值逻辑收编进生产代码，
+// 供 `verify::verify_cold_unit_against_source` 的强制校验闸门复用——见
+// `verify.rs` 模块文档，消除「测试自己一套、生产代码另一套」的重复与
+// 漂移风险），本文件不再本地重复定义。
 
 #[test]
 fn coldunit_roundtrip_every_session_in_hot_small_fixture_is_lossless() {
