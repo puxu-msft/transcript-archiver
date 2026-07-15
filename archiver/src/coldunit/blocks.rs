@@ -46,6 +46,21 @@ pub struct KindBuffer {
     buffer: Vec<u8>,
     /// 阈值：`buffer.len()` 达到或超过该值时应该 flush。
     threshold_bytes: usize,
+    /// 本批次（当前累积缓冲区）内追加过的对象哈希，按追加顺序保存。
+    ///
+    /// **性能修复**（Phase 2 收尾真实数据基准发现的 O(N²) 根因）：flush
+    /// 时需要知道「这批缓冲区里有哪些对象」才能写 `object_index`。最初
+    /// 实现是让调用方（`coldunit::writer::flush_kind`）反查
+    /// `DedupTable::iter()` 全表扫描再按 kind 过滤——这个全表扫描的代价
+    /// 是「当前整个 session 已插入的全部唯一对象数」，而 flush 会随着
+    /// 数据增长反复发生，导致总体退化为 O(唯一对象数²)。实测在真实
+    /// 1445-entry session 上，写到 700~900 条 entry 时单批次耗时已涨到
+    /// 数十秒——这不是去重/哈希本身慢（已用独立 profiling 验证哈希+
+    /// canonical 化对 70 万个 unit 仅耗时约 2 秒），而是这个全表扫描的
+    /// 累积效应。修复：本缓冲区自己按追加顺序记录「这批次内出现过的
+    /// 哈希」，flush 时直接消费这个列表（O(本批次对象数)，与 session
+    /// 总大小无关），不再依赖 `DedupTable` 的全表遍历。
+    batch_hashes: Vec<(ContentHash, u64, u64)>,
 }
 
 impl KindBuffer {
@@ -54,6 +69,7 @@ impl KindBuffer {
             kind,
             buffer: Vec::new(),
             threshold_bytes,
+            batch_hashes: Vec::new(),
         }
     }
 
@@ -62,11 +78,14 @@ impl KindBuffer {
     }
 
     /// 追加一个对象的字节，返回它在缓冲区内的 `(offset, length)`（尚未
-    /// 落盘，block_id 由调用方在真正 flush 时才知道）。
-    pub fn append(&mut self, bytes: &[u8]) -> (u64, u64) {
+    /// 落盘，block_id 由调用方在真正 flush 时才知道）。`hash` 由调用方
+    /// 提供（去重表已经算过一次，这里只是顺带记一笔，不重复计算）。
+    pub fn append(&mut self, hash: ContentHash, bytes: &[u8]) -> (u64, u64) {
         let offset = self.buffer.len() as u64;
         self.buffer.extend_from_slice(bytes);
-        (offset, bytes.len() as u64)
+        let length = bytes.len() as u64;
+        self.batch_hashes.push((hash, offset, length));
+        (offset, length)
     }
 
     /// 是否已达到 flush 阈值。
@@ -86,9 +105,10 @@ impl KindBuffer {
         &self.buffer[start..end]
     }
 
-    /// 取出当前缓冲区全部字节（用于 flush 落盘），并清空缓冲区。
-    pub fn take_buffer(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buffer)
+    /// 取出当前缓冲区全部字节 + 本批次的哈希定位列表（用于 flush 落盘），
+    /// 并清空缓冲区。
+    pub fn take_buffer(&mut self) -> (Vec<u8>, Vec<(ContentHash, u64, u64)>) {
+        (std::mem::take(&mut self.buffer), std::mem::take(&mut self.batch_hashes))
     }
 
     pub fn buffered_len(&self) -> usize {
@@ -208,8 +228,8 @@ mod tests {
     #[test]
     fn kind_buffer_append_and_slice_roundtrip() {
         let mut buf = KindBuffer::new(UnitKind::Message, 1024);
-        let (off1, len1) = buf.append(b"hello");
-        let (off2, len2) = buf.append(b"world!");
+        let (off1, len1) = buf.append([1u8; 32], b"hello");
+        let (off2, len2) = buf.append([2u8; 32], b"world!");
         assert_eq!(off1, 0);
         assert_eq!(len1, 5);
         assert_eq!(off2, 5);
@@ -222,26 +242,28 @@ mod tests {
     fn kind_buffer_should_flush_when_threshold_reached() {
         let mut buf = KindBuffer::new(UnitKind::Tool, 10);
         assert!(!buf.should_flush());
-        buf.append(b"12345");
+        buf.append([1u8; 32], b"12345");
         assert!(!buf.should_flush());
-        buf.append(b"678901");
+        buf.append([2u8; 32], b"678901");
         assert!(buf.should_flush());
     }
 
     #[test]
-    fn kind_buffer_take_buffer_clears_and_returns_bytes() {
+    fn kind_buffer_take_buffer_clears_and_returns_bytes_and_hashes() {
         let mut buf = KindBuffer::new(UnitKind::Message, 1024);
-        buf.append(b"abc");
-        let taken = buf.take_buffer();
+        let hash = [7u8; 32];
+        buf.append(hash, b"abc");
+        let (taken, batch_hashes) = buf.take_buffer();
         assert_eq!(taken, b"abc");
+        assert_eq!(batch_hashes, vec![(hash, 0u64, 3u64)]);
         assert!(buf.is_empty());
     }
 
     #[test]
     fn block_buffers_tracks_multiple_kinds_independently() {
         let mut buffers = BlockBuffers::new(10);
-        buffers.buffer_mut(UnitKind::Message).append(b"12345678901"); // 11 bytes >= 10
-        buffers.buffer_mut(UnitKind::Tool).append(b"abc"); // 3 bytes < 10
+        buffers.buffer_mut(UnitKind::Message).append([1u8; 32], b"12345678901"); // 11 bytes >= 10
+        buffers.buffer_mut(UnitKind::Tool).append([2u8; 32], b"abc"); // 3 bytes < 10
 
         let ready = buffers.kinds_ready_to_flush();
         assert_eq!(ready, vec![UnitKind::Message]);

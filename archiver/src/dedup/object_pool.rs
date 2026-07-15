@@ -86,7 +86,7 @@ impl ObjectPool {
 
         match self.dedup_table.get(&hash) {
             None => {
-                let (offset, length) = self.buffers.buffer_mut(kind).append(&bytes);
+                let (offset, length) = self.buffers.buffer_mut(kind).append(hash, &bytes);
                 self.dedup_table.insert(
                     hash,
                     ObjectLocation::Buffered {

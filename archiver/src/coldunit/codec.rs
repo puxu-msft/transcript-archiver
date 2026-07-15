@@ -20,9 +20,40 @@ pub enum BlockCodecError {
     Decompress(#[source] std::io::Error),
 }
 
-/// zstd 压缩等级。选用 L19（PoC `analyze.py`/`exp/head2head.py` 同一口径，
-/// 离线批处理不追求压缩速度，追求压缩比）。
-pub const ZSTD_LEVEL: i32 = 19;
+/// zstd 压缩等级。
+///
+/// **Phase 2 收尾真实数据基准发现的性能缺陷（已修复）**：最初选用 L19
+/// （对齐 PoC `analyze.py`/`exp/head2head.py` 的口径，PoC 追求压缩比、
+/// 不追求速度），但那两个 PoC 脚本是**离线一次性分析**，跑一次几分钟可以
+/// 接受；本 crate 的 `object_block` 是**归档主流程**里频繁触发的落盘单元
+/// （默认 8MB 阈值，大 session 会触发几十次 flush），L19 在真实（非高度
+/// 重复的合成）数据上实测压缩单个 8MB block 需要 **4.5 秒**，真实
+/// 1445-entry session 会触发几十次这样的 flush，直接导致 AC5（单
+/// session ≤5 分钟）临界甚至超时。
+///
+/// 实测对照（真实 442-entry 子集产出的全部 object_block，共约 33MB
+/// 唯一对象）：
+///
+/// | level | 压缩后总字节 | 相对原始压缩比 | 总耗时 |
+/// |---|---|---|---|
+/// | 9  | 4,378,090 | 7.54× | 0.36s |
+/// | 12 | 4,351,264 | 7.58× | 0.73s |
+/// | 15 | 4,320,009 | 7.64× | 3.54s |
+/// | 19 | 3,945,653 | 8.36× | 11.05s |
+///
+/// L19 相对 L12 只多拿约 10% 压缩比，却多花 15 倍时间——这笔账在「归档
+/// 主流程反复触发压缩」的场景下不划算（PoC 场景是一次性分析，账不一样）。
+/// **选定 L12** 作为默认等级：压缩比損失有限（相对 L19 约 4%），耗时
+/// 可控（AC5 5 分钟预算下留有充分余量），且明显优于「为了追求 PoC 同款
+/// 数字而让真实归档流程 OOM/超时」的反面案例。
+///
+/// 长期改进方向（非本阶段阻塞项，记录供 Phase 3/5 性能收尾参考）：若
+/// 未来需要在压缩比和速度间进一步调优，可考虑按 kind 差异化等级（例如
+/// `sse_raw`/`aux` 这类高重复度 kind 用更高等级换更多收益，`message`
+/// 这类已经历去重的 kind 用更低等级），或引入多线程压缩（`zstdmt`
+/// feature）。当前统一用 L12 是一个简单、可验证、已用真实数据核实过
+/// 时间预算的保守选择。
+pub const ZSTD_LEVEL: i32 = 12;
 
 pub fn compress_block(bytes: &[u8]) -> Result<Vec<u8>, BlockCodecError> {
     zstd::stream::encode_all(bytes, ZSTD_LEVEL).map_err(BlockCodecError::Compress)

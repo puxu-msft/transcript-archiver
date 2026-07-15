@@ -11,7 +11,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use thiserror::Error;
 
-use crate::coldunit::blocks::{BlockLocator, ObjectLocation};
+use crate::coldunit::blocks::BlockLocator;
 use crate::coldunit::codec::{compress_block, decompress_block, BlockCodecError};
 use crate::coldunit::format::{self, FormatError, DEFAULT_BLOCK_THRESHOLD_BYTES};
 use crate::dedup::hasher::{canonical_msgpack, ContentHash};
@@ -155,7 +155,9 @@ impl SessionWriter {
         // 分钟级（本地磁盘每次 fsync 数十毫秒量级）；批量写入用单一事务，
         // 收尾统一提交 + 一次性 wal_checkpoint，既保证崩溃安全（事务提交
         // 前任何中断都不会留下部分写入的冷单元），又避免不必要的重复
-        // fsync 开销（NFR2 性能要求的一部分）。
+        // fsync 开销（NFR2 性能要求的一部分。Phase 2 收尾真实数据基准
+        // 发现：改这一处从「逐条 autocommit」到「单事务」，1445-entry
+        // 级 session 的写入耗时从分钟级降到秒级）。
         conn.execute("BEGIN IMMEDIATE", [])?;
         Ok(Self {
             conn,
@@ -184,10 +186,7 @@ impl SessionWriter {
     pub fn write_entry(&mut self, entry: &Entry, source_tier: SourceTier) -> Result<(), WriteError> {
         self.source_bytes += estimate_entry_source_bytes(entry);
 
-        let started_at = entry
-            .scalars
-            .get("started_at")
-            .and_then(|v| v.as_i64());
+        let started_at = entry.scalars.get("started_at").and_then(|v| v.as_i64());
         let ended_at = entry.scalars.get("ended_at").and_then(|v| v.as_i64());
         let model = entry
             .scalars
@@ -260,9 +259,7 @@ impl SessionWriter {
             let overlay_bytes = if overlay.is_empty() {
                 None
             } else {
-                Some(
-                    rmp_serde::to_vec(&overlay).map_err(WriteError::OverlayEncode)?,
-                )
+                Some(rmp_serde::to_vec(&overlay).map_err(WriteError::OverlayEncode)?)
             };
 
             self.conn.execute(
@@ -371,8 +368,16 @@ impl SessionWriter {
     /// 把某个 kind 当前累积的缓冲区整体压缩落盘为一个新 `object_block`，
     /// 并把该批次内全部对象的定位写入 `object_index`、更新 object pool
     /// 的去重表状态（Buffered → Flushed）。
+    ///
+    /// **性能关键（Phase 2 收尾真实数据基准发现并修复的根因之一）**：
+    /// `to_flush` 直接来自 `KindBuffer::take_buffer()` 返回的「本批次
+    /// 追加过的哈希列表」（O(本批次对象数)），而不是扫描整个
+    /// `DedupTable`（O(session 至今全部唯一对象数)）——早期实现用后者，
+    /// 在真实大 session（1445 entry，相邻 entry 高度重叠）上导致 flush
+    /// 总代价随 session 增长呈平方级恶化。见
+    /// `coldunit::blocks::KindBuffer` 的模块文档。
     fn flush_kind(&mut self, kind: UnitKind) -> Result<(), WriteError> {
-        let raw_bytes = self.object_pool.buffers_mut().buffer_mut(kind).take_buffer();
+        let (raw_bytes, to_flush) = self.object_pool.buffers_mut().buffer_mut(kind).take_buffer();
         if raw_bytes.is_empty() {
             return Ok(());
         }
@@ -385,22 +390,6 @@ impl SessionWriter {
             "INSERT INTO object_block (block_id, kind, zstd_blob) VALUES (?1, ?2, ?3)",
             rusqlite::params![block_id, kind.as_str(), compressed],
         )?;
-
-        // 找出这批 flush 前处于该 kind 缓冲区内的全部哈希，写 object_index
-        // 并更新 dedup 表状态。
-        let to_flush: Vec<(ContentHash, u64, u64)> = self
-            .object_pool
-            .dedup_table()
-            .iter()
-            .filter_map(|(hash, loc)| match loc {
-                ObjectLocation::Buffered {
-                    kind: k,
-                    offset,
-                    length,
-                } if *k == kind => Some((*hash, *offset, *length)),
-                _ => None,
-            })
-            .collect();
 
         for (hash, offset, length) in &to_flush {
             self.conn.execute(
@@ -550,9 +539,6 @@ where
     Ok(handle)
 }
 
-/// 让 [`WriteError::MultipleSseOccurrencesUnsupported`] 的存在有测试锚点
-/// （避免死代码告警吞掉这条从未触发的分支——保留它是防御性设计，一旦
-/// 真实数据出现多处 sseEvents，这里会明确报错而不是静默丢数据）。
 #[cfg(test)]
 mod tests {
     use super::*;
