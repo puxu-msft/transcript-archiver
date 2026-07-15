@@ -97,6 +97,8 @@ archiver/
 
 ## 3. Phase 0 — Crate 脚手架 + 只读探测 CLI
 
+**状态：已完成**（2026-07-15）。crate 位于 `archiver/`；`cargo build`/`cargo test` 全绿；CLI `archiver status --db <path>` 已对 `tests/fixtures/{hot_small,tier1_small}.db` 跑通；真实源库（`archive.db`、`archive-t2-*.db`、`archive-000{1..7}.db`）抽取前后 mtime/size 逐一核对一致（`history.db` 因服务进程持续在线写入而 mtime/size 变化，与本次只读抽取操作无关，已用只读连接 + 抽取前后快照方式确认脚本本身未写入）。**发现一处 R3 schema 认知偏差**：kick-off 假设 `archive-0001..0007.db` 是「v1 chunk 格式」（`sealed_chunk` 表），但实测这 7 个文件的表结构与 `archive-t2-*.db` 完全相同（`sealed_meta`+`sealed_column`，`meta.format=2`），即现网**没有真正的 v1 `sealed_chunk` 格式实例**——v1 读适配层（Phase 4）无法用现网数据做 golden 测试，需人工合成 fixture 覆盖，已记入下方风险供 Phase 4 执行者知悉。详见 Phase 0 交付报告（commit message + 本节）。
+
 **目标**：建立可编译、可测试的项目骨架；提供一个只读 CLI 子命令，能安全地对着 HOT/TIER-1/TIER-2 文件的**只读拷贝**跑基本统计（session 数、entry 数、各 stage 字节数），验证 rusqlite 连接、PRAGMA、依赖打通。
 
 **涉及文件**：`archiver/Cargo.toml`、`src/main.rs`、`src/cli.rs`、`src/config.rs`、`src/db/connection.rs`、`tests/fixtures/`（准备小型只读拷贝的脚本，见下）。
