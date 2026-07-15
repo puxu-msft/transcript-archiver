@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use archiver::coldunit::reader::{read_cold_unit, AssembledEntry};
+use archiver::coldunit::reader::{AssembledEntry, read_cold_unit};
 use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::hot::{list_entry_ids, read_entry};
 use archiver::ledger::SourceTier;
@@ -70,8 +70,13 @@ fn coldunit_roundtrip_every_session_in_hot_small_fixture_is_lossless() {
         };
         let cold_path = dir.path().join(format!("{safe_name}.db"));
 
-        let handle = write_cold_unit(&cold_path, session_id, entries.iter().cloned(), SourceTier::Hot)
-            .unwrap_or_else(|e| panic!("write_cold_unit 失败（session={session_id}）: {e}"));
+        let handle = write_cold_unit(
+            &cold_path,
+            session_id,
+            entries.iter().cloned(),
+            SourceTier::Hot,
+        )
+        .unwrap_or_else(|e| panic!("write_cold_unit 失败（session={session_id}）: {e}"));
 
         assert_eq!(handle.stats.collisions, 0, "碰撞数应为 0（NFR1）");
 
@@ -106,7 +111,10 @@ fn coldunit_roundtrip_every_session_in_hot_small_fixture_is_lossless() {
         }
     }
 
-    println!("coldunit 往返：已核对 {total_checked} 个 entry（跨 {} 个 session，含 scalars 全字段独立地面真值对比）", by_session.len());
+    println!(
+        "coldunit 往返：已核对 {total_checked} 个 entry（跨 {} 个 session，含 scalars 全字段独立地面真值对比）",
+        by_session.len()
+    );
 }
 
 #[test]
@@ -117,9 +125,19 @@ fn coldunit_roundtrip_tier1_small_fixture_is_lossless() {
 
     let dir = tempfile::tempdir().unwrap();
     for (session_id, entries) in &by_session {
-        let safe_name = if session_id.is_empty() { "unnamed".to_string() } else { session_id.clone() };
+        let safe_name = if session_id.is_empty() {
+            "unnamed".to_string()
+        } else {
+            session_id.clone()
+        };
         let cold_path = dir.path().join(format!("{safe_name}.db"));
-        let handle = write_cold_unit(&cold_path, session_id, entries.iter().cloned(), SourceTier::Tier1).unwrap();
+        let handle = write_cold_unit(
+            &cold_path,
+            session_id,
+            entries.iter().cloned(),
+            SourceTier::Tier1,
+        )
+        .unwrap();
         assert_eq!(handle.stats.collisions, 0);
 
         let assembled = read_cold_unit(&cold_path).unwrap();
@@ -181,8 +199,13 @@ fn coldunit_roundtrip_preserves_nested_sse_events_not_at_root_pointer() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested_sse.db");
-    write_cold_unit(&path, "nested_sse_session", std::iter::once(entry.clone()), SourceTier::Hot)
-        .expect("write_cold_unit should succeed");
+    write_cold_unit(
+        &path,
+        "nested_sse_session",
+        std::iter::once(entry.clone()),
+        SourceTier::Hot,
+    )
+    .expect("write_cold_unit should succeed");
 
     let assembled = read_cold_unit(&path).expect("read_cold_unit should succeed");
     assert_eq!(assembled.entries.len(), 1);

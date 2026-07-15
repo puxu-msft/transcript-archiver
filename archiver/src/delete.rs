@@ -58,7 +58,9 @@ pub enum DeleteError {
     #[error("sqlite 操作失败: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("第三闸门（显式确认）未通过：调用方必须显式传入 confirmed=true 才能删除源数据，绝不提供默认放行")]
+    #[error(
+        "第三闸门（显式确认）未通过：调用方必须显式传入 confirmed=true 才能删除源数据，绝不提供默认放行"
+    )]
     NotConfirmed,
 
     #[error("第二闸门（强制无损校验）未通过，源数据未被删除: {0}")]
@@ -67,10 +69,14 @@ pub enum DeleteError {
     #[error("第四闸门（冷单元已落持久存储）未通过：{reason}")]
     NotDurable { reason: String },
 
-    #[error("必需的表不存在（{table}），无法继续删除操作——生产环境 history.db 的 schema 必须包含该表，缺失通常意味着传入了非法/损坏的源库")]
+    #[error(
+        "必需的表不存在（{table}），无法继续删除操作——生产环境 history.db 的 schema 必须包含该表，缺失通常意味着传入了非法/损坏的源库"
+    )]
     MissingTable { table: &'static str },
 
-    #[error("磁盘空间不足，无法安全执行全量 VACUUM：需要至少 {required_bytes} 字节可用（源库大小 × 1.2），实际可用 {available_bytes} 字节")]
+    #[error(
+        "磁盘空间不足，无法安全执行全量 VACUUM：需要至少 {required_bytes} 字节可用（源库大小 × 1.2），实际可用 {available_bytes} 字节"
+    )]
     InsufficientDiskForVacuum {
         required_bytes: u64,
         available_bytes: u64,
@@ -130,9 +136,12 @@ pub fn dry_run(conn: &Connection, session_id: &str) -> Result<DryRunReport, Dele
         |row| row.get(0),
     )?;
 
-    let (estimated_msg_blob_orphan_rows, estimated_msg_blob_orphan_bytes) =
-        if table_exists(conn, "req_msg")? && table_exists(conn, "msg_blob")? {
-            let (rows, bytes): (i64, Option<i64>) = conn.query_row(
+    let (estimated_msg_blob_orphan_rows, estimated_msg_blob_orphan_bytes) = if table_exists(
+        conn, "req_msg",
+    )? && table_exists(
+        conn, "msg_blob",
+    )? {
+        let (rows, bytes): (i64, Option<i64>) = conn.query_row(
                 "SELECT COUNT(*), SUM(LENGTH(text)) FROM msg_blob
                  WHERE hash IN (SELECT hash FROM req_msg WHERE req_id IN (SELECT id FROM entries_v2 WHERE session_id = ?1))
                    AND NOT EXISTS (
@@ -143,10 +152,10 @@ pub fn dry_run(conn: &Connection, session_id: &str) -> Result<DryRunReport, Dele
                 [session_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            (Some(rows), Some(bytes.unwrap_or(0)))
-        } else {
-            (None, None)
-        };
+        (Some(rows), Some(bytes.unwrap_or(0)))
+    } else {
+        (None, None)
+    };
 
     let estimated_response_sessions_rows = if table_exists(conn, "response_sessions")? {
         let count: i64 = conn.query_row(
@@ -228,9 +237,17 @@ pub fn delete_session(
     // 第四闸门：冷单元已落持久存储（重新打开、重新计数）。
     assert_cold_unit_durable(cold_unit_path, verify_report.checked_entry_count)?;
 
-    for table in ["entry_stages", "req_aux", "req_msg", "msg_blob", "response_sessions"] {
+    for table in [
+        "entry_stages",
+        "req_aux",
+        "req_msg",
+        "msg_blob",
+        "response_sessions",
+    ] {
         if !table_exists(conn, table)? {
-            return Err(DeleteError::MissingTable { table: static_table_name(table) });
+            return Err(DeleteError::MissingTable {
+                table: static_table_name(table),
+            });
         }
     }
 
@@ -255,7 +272,10 @@ pub fn delete_session(
 
 /// 事务体：真正执行级联删除 + GC + response_sessions 清理。调用方负责
 /// BEGIN/COMMIT/ROLLBACK。
-fn run_delete_transaction(conn: &Connection, session_id: &str) -> Result<DeleteReport, DeleteError> {
+fn run_delete_transaction(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<DeleteReport, DeleteError> {
     let entry_ids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
         stmt.query_map([session_id], |row| row.get::<_, String>(0))?
@@ -270,7 +290,10 @@ fn run_delete_transaction(conn: &Connection, session_id: &str) -> Result<DeleteR
     }
 
     let placeholders = entry_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let params: Vec<&dyn rusqlite::ToSql> = entry_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let params: Vec<&dyn rusqlite::ToSql> = entry_ids
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
 
     let deleted_entry_stage_row_count = conn.execute(
         &format!("DELETE FROM entry_stages WHERE entry_id IN ({placeholders})"),
@@ -287,10 +310,8 @@ fn run_delete_transaction(conn: &Connection, session_id: &str) -> Result<DeleteR
         params.as_slice(),
     )? as i64;
 
-    let deleted_entry_count = conn.execute(
-        "DELETE FROM entries_v2 WHERE session_id = ?1",
-        [session_id],
-    )? as i64;
+    let deleted_entry_count =
+        conn.execute("DELETE FROM entries_v2 WHERE session_id = ?1", [session_id])? as i64;
 
     // msg_blob 孤儿 GC：复用 `GC_ORPHAN_MSG_BLOB_SQL` 同款 SQL 语义
     // （write.ts）——删 req_msg 不会自动带走 msg_blob（无 FK），必须显式
@@ -328,17 +349,21 @@ fn run_delete_transaction(conn: &Connection, session_id: &str) -> Result<DeleteR
 /// 重新统计 `manifest_entry` 行数，确认与刚才强制校验时的
 /// `expected_entry_count` 一致。任何打开失败/计数不符都视为「未通过
 /// 持久化校验」。
-pub fn assert_cold_unit_durable(cold_unit_path: &Path, expected_entry_count: usize) -> Result<(), DeleteError> {
+pub fn assert_cold_unit_durable(
+    cold_unit_path: &Path,
+    expected_entry_count: usize,
+) -> Result<(), DeleteError> {
     if !cold_unit_path.exists() {
         return Err(DeleteError::NotDurable {
             reason: format!("冷单元文件不存在: {}", cold_unit_path.display()),
         });
     }
 
-    let conn = Connection::open_with_flags(cold_unit_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| DeleteError::NotDurable {
-            reason: format!("重新打开冷单元失败（可能未完全落盘/已损坏）: {e}"),
-        })?;
+    let conn =
+        Connection::open_with_flags(cold_unit_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| DeleteError::NotDurable {
+                reason: format!("重新打开冷单元失败（可能未完全落盘/已损坏）: {e}"),
+            })?;
 
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM manifest_entry", [], |row| row.get(0))
@@ -371,7 +396,11 @@ pub fn assert_cold_unit_durable(cold_unit_path: &Path, expected_entry_count: usi
 pub fn incremental_reclaim(conn: &Connection) -> Result<(), DeleteError> {
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))
         .map_err(map_busy_or_propagate)?;
-    conn.execute("PRAGMA incremental_vacuum", [])
+    // `PRAGMA incremental_vacuum` 在部分 sqlite 版本/调用路径下会像一条
+    // 查询一样产出（空）结果集，`Connection::execute` 在这种情况下会报
+    // `ExecuteReturnedResults`——用 `execute_batch` 走「不关心结果集」的
+    // 执行路径，避免这个误判。
+    conn.execute_batch("PRAGMA incremental_vacuum")
         .map_err(map_busy_or_propagate)?;
     Ok(())
 }
@@ -421,7 +450,8 @@ fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
         err,
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error {
-                code: rusqlite::ffi::ErrorCode::DatabaseBusy | rusqlite::ffi::ErrorCode::DatabaseLocked,
+                code: rusqlite::ffi::ErrorCode::DatabaseBusy
+                    | rusqlite::ffi::ErrorCode::DatabaseLocked,
                 ..
             },
             _,
@@ -493,7 +523,11 @@ mod tests {
         assert!(matches!(result, Err(DeleteError::NotConfirmed)));
 
         let remaining: i64 = conn
-            .query_row("SELECT COUNT(*) FROM entries_v2 WHERE session_id='s1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM entries_v2 WHERE session_id='s1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(remaining, 1, "未确认时源数据必须保持原样");
     }

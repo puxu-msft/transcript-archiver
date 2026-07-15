@@ -209,7 +209,8 @@ mod tests {
         insert_entry(&conn, "e4", Some("s2"), 9999);
         drop(conn);
 
-        let result = select_cold_sessions(&path, None, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
+        let result =
+            select_cold_sessions(&path, None, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
 
         assert_eq!(result.selected_session_ids, vec!["s1".to_string()]);
         assert!(result.excluded_split_session_ids.is_empty());
@@ -226,7 +227,8 @@ mod tests {
         insert_entry(&conn, "e3", Some("s1"), 1000);
         drop(conn);
 
-        let result = select_cold_sessions(&path, None, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
+        let result =
+            select_cold_sessions(&path, None, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
 
         assert_eq!(result.selected_session_ids, vec!["s1".to_string()]);
     }
@@ -241,8 +243,12 @@ mod tests {
         insert_entry(&conn, "e2", Some("older"), 1000);
         drop(conn);
 
-        let result = select_cold_sessions(&path, None, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
+        let result =
+            select_cold_sessions(&path, None, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
 
-        assert_eq!(result.selected_session_ids, vec!["older".to_string(), "newer".to_string()]);
+        assert_eq!(
+            result.selected_session_ids,
+            vec!["older".to_string(), "newer".to_string()]
+        );
     }
 }

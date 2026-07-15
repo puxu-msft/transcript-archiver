@@ -36,10 +36,10 @@
 use std::path::Path;
 
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::coldunit::reader::{read_cold_unit_entries, AssembledEntry, ReadError};
+use crate::coldunit::reader::{AssembledEntry, ReadError, read_cold_unit_entries};
 use crate::db::hot::{self, HotReadError};
 use crate::model::Entry;
 
@@ -216,24 +216,25 @@ pub fn verify_cold_unit_against_source(
     session_id: &str,
 ) -> Result<VerifyReport, VerifyError> {
     let expected_ids: Vec<String> = {
-        let mut stmt = source_conn
-            .prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
+        let mut stmt = source_conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
         stmt.query_map([session_id], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
     let expected_count = expected_ids.len();
 
-    let reader = read_cold_unit_entries(cold_unit_path).map_err(|source| VerifyError::ColdUnitRead {
-        entry_id: None,
-        source,
-    })?;
-
-    let mut checked_entry_count = 0usize;
-    for assembled_result in reader {
-        let assembled: AssembledEntry = assembled_result.map_err(|source| VerifyError::ColdUnitRead {
+    let reader =
+        read_cold_unit_entries(cold_unit_path).map_err(|source| VerifyError::ColdUnitRead {
             entry_id: None,
             source,
         })?;
+
+    let mut checked_entry_count = 0usize;
+    for assembled_result in reader {
+        let assembled: AssembledEntry =
+            assembled_result.map_err(|source| VerifyError::ColdUnitRead {
+                entry_id: None,
+                source,
+            })?;
 
         let source_entry = hot::read_entry(source_conn, &assembled.entry_id).map_err(|source| {
             VerifyError::SourceEntryRead {
@@ -263,7 +264,9 @@ pub fn verify_cold_unit_against_source(
         });
     }
 
-    Ok(VerifyReport { checked_entry_count })
+    Ok(VerifyReport {
+        checked_entry_count,
+    })
 }
 
 #[cfg(test)]
@@ -288,7 +291,10 @@ mod tests {
     fn canonical_eq_false_for_int_vs_float_type_difference() {
         let a = json!(1);
         let b = json!(1.0);
-        assert!(!canonical_eq(&a, &b), "类型等价但不归一：1 与 1.0 应视为不同");
+        assert!(
+            !canonical_eq(&a, &b),
+            "类型等价但不归一：1 与 1.0 应视为不同"
+        );
     }
 
     #[test]
