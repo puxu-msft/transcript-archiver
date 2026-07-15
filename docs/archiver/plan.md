@@ -122,6 +122,8 @@ archiver/
 
 ## 4. Phase 1 — HOT + legacy 解析 → Entry 模型 + 无损往返验证
 
+**状态：已完成**（2026-07-15）。`cargo build`/`cargo test` 全绿（38 个测试：18 单元 + 20 集成）。`src/db/hot.rs` 实现了 `entries_v2`（动态列读取，R3 未知字段透传进 `Entry::scalars`）+ `entry_stages`（含 `request_group` 容器帧透明展开，镜像 `decodeStageRows`）+ `req_aux` 的读取；`src/model/entry.rs` 定义 `Entry`/`StagePayload`/`AuxFacet`；`src/db/codec.rs` 提供 HOT/TIER-1 共享的 gzip/zstd 自动分派解压（供 Phase 4 `db/tier1.rs` 直接复用，避免重复实现）；`src/verify.rs` 提供 canonical 比较（直接委托 `serde_json::Value::eq`，天然满足 spec 的 key 排序无关/array 顺序敏感/类型不归一语义）。真实 fixture（`tests/fixtures/hot_small.db`/`tier1_small.db`）全部 entry 无损往返验证通过（独立实现的地面真值解压器 vs 被测代码结果 canonical 相等）；人工合成的 legacy head-only fixture（现网无此类样本，见 Phase 0 发现）已覆盖；`tests/fixtures/edge_cases.json` 边界（i64::MAX/MIN、u64::MAX、-0 整数/浮点、NFC/NFD Unicode）往返保型验证通过；`tests/msgpack_numeric_spike_test.rs` 验证 rmp-serde 在不启用 `arbitrary_precision` 时对 `serde_json::Value` 的 msgpack transcode 完全保真，无需缓解方案（结论详见该测试文件头注释）。详见 Phase 1 交付报告。
+
 **目标**：镜像 `serialize.ts::assembleFullEntry`/`deserializeEntry` 的读法，把 HOT `entry_stages`（含 `request_group` 透明展开）+ legacy head `blob_gz` + `entries_v2` 标量 + `req_aux` 组装成内部 `Entry` 结构；**不做去重、不做冷单元、不删源**，只验证「解析后再序列化 = 语义等价于源」。这是 FR1 的落地 + AC1 的前置骨架。
 
 **涉及文件**：`src/model/entry.rs`、`src/model/message.rs`、`src/db/hot.rs`、`src/normalize.rs`（先只做 canonicalize，不做易失标记剥离——那是 Phase 2）、`src/verify.rs`（先写最小版：两个 `serde_json::Value` 的 canonical 比较）。

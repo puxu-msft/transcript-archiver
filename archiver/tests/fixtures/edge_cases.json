@@ -1,0 +1,15 @@
+{
+  "int_one": 1,
+  "float_one": 1.0,
+  "negative_zero_int": -0,
+  "negative_zero_float": -0.0,
+  "int_i64_max": 9223372036854775807,
+  "int_i64_min": -9223372036854775808,
+  "int_u64_max": 18446744073709551615,
+  "nfc_e_acute": "é",
+  "nfd_e_plus_combining_acute": "é",
+  "nested": {
+    "array_order_sensitive": [3, 1, 2],
+    "object_key_order": {"z": 1, "a": 2}
+  }
+}
