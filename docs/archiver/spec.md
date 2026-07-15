@@ -1,6 +1,6 @@
 # copilot-api history.db 归档压缩器 — 规格说明（Spec）
 
-- 状态：草案 v3（v2 基础上：用户确认吸收三层遗留数据、压缩核理由深化为会话 DAG 拓扑论证、处理复审次要项；待终审 → 待用户定稿）
+- 状态：**Accepted**（2026-07-15 用户定稿；经三轮 reviewer 评审 blocker 清零）
 - 关联：`exp/`（PoC 与三轴量化）、`exp/report/head2head-findings.md`（压缩核实测 + windowLog 对照）、`exp/report/fork-structure-findings.md`（会话 DAG 结构验证）、`spec-review-disposition.md`（评审处置）
 - 上游源码事实：`/home/xp/src/copilot-api-js`（copilot-api 权威实现）
 - 口径：本文只谈 **what & why**（问题、意图、验收），实现细节（how）留给 plan。
