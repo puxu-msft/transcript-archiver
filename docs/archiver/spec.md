@@ -61,6 +61,7 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 
 ### FR2 冷单元（G2/G5/D3）
 - 显式内容寻址 object 池：唯一 unit（message/tool/system_block/skeleton）各存一份（sha256 + 完整字节比对判等，杜绝碰撞误去重），entry 通过**有序** ref 列表重建 message 序列。
+- **逐轮易失标记无损归一**：`cache_control`/`ephemeral` 等断点标记被 Claude Code 每轮挪位，若算进内容哈希会使同一消息哈希成不同值（实测多存约 **30%** 唯一对象）。去重核须把这类标记**从内容哈希中剥离、记入 skeleton**（重建时无损贴回），使内容节点干净去重、压缩再提约 30%，同时守 G2 无损。这类「须归一的易失字段」清单在 plan 阶段据源码（`normalize-message.ts` 是参照但其为有损搜索用，我们要无损版）确定。
 - SSE 事件转**列式**（offsetMs 时序 + type 字典 + raw），保诊断语义。
 - skeleton 保留以无损重建每 stage 结构；attempt/aux 作为一等结构保留。
 - 二进制编码（msgpack 或等价）+ zstd。按 session 分片，自包含。
@@ -129,7 +130,7 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 
 **压缩核论证（为何是内容寻址去重，而非 session-group 列式+LDM）**：
 
-1. **本质：会话是分叉 DAG，不是线性链**（`exp/report/fork-structure-findings.md`）。实测三个 session `forks = reqs − 1`——几乎每个请求的消息序列都与相邻请求分叉（尾部改写 / forked context / rewind）。message 是 DAG 节点；内容寻址给每节点身份，去重 = 重建 DAG、共享节点只存一份，**不管分叉、顺序、距离**。内容寻址比理想化的「相邻前缀 diff」少存 **3–27×**（750 session 27×）——因为分叉后前缀 diff 误判整段尾部已变而重存。
+1. **本质：会话是分叉 DAG，不是线性链**（`exp/report/fork-structure-findings.md`）。实测真实结构性分叉率约 **9%–26%**（剥离 cache_control 漂移噪声后；原始 `forks≈reqs−1` 含 74%–91% 的 cache_control 逐轮挪位伪 fork，非真实语义分叉）——仍显著高于 0，「request N = request N−1 + 尾部追加」的线性假设不成立。message 是 DAG 节点；内容寻址给每节点身份，去重 = 重建 DAG、共享节点只存一份，**不管分叉、顺序、距离**。内容寻址比理想化的「相邻前缀 diff」少存 **3–27×**（剥噪声后 3.9–40×）——分叉后前缀 diff 误判整段尾部已变而重存。关键指标 `fork_save%`（内容寻址相对线性 diff 的额外收益）剥噪声前后几乎不变，故此结论不依赖被夸大的 fork 计数。
 
 2. **LDM（字节局部性）结构上折不掉两类重复**（`exp/report/head2head-findings.md`）：(a) 超大会话未压内容达 GB 级，跨请求重复相距超窗口；(b) TS v2 把同一份 messages 投影进两个独立 zstd 流（实测各占 20.7%、字节相等），独立流之间无论窗口多大都不折叠。内容寻址跨流/跨分叉坍缩。
 

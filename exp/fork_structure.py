@@ -22,7 +22,21 @@ _dc = zstd.ZstdDecompressor()
 dec = lambda b: _dc.decompress(b, max_output_size=512 * 1024 * 1024) if b[:4] == ZMAGIC else b
 
 
+STRIP_CC = bool(os.environ.get("STRIP_CC"))
+
+
+def _strip_cc(o):
+    """剥离 cache_control / ephemeral 等逐轮易失标记 (copilot-api normalize-message 同款噪声)。"""
+    if isinstance(o, dict):
+        return {k: _strip_cc(v) for k, v in o.items() if k not in ("cache_control", "ephemeral")}
+    if isinstance(o, list):
+        return [_strip_cc(x) for x in o]
+    return o
+
+
 def canon(o):
+    if STRIP_CC:
+        o = _strip_cc(o)
     if isinstance(o, dict): return {k: canon(o[k]) for k in sorted(o)}
     if isinstance(o, list): return [canon(x) for x in o]
     return o

@@ -1,0 +1,5 @@
+session         reqs      raw  lin_adj     cas  forks fork_save%  cas/raw
+1a1428a4-9c8e-  1445   177434    34769    3385    166     17.69%  0.0191
+e6ffc6de-df8f-   750   288572    61524    1541    195     20.79%  0.0053
+aca9db5c-19cc-   615   260060     5052    1286     54      1.45%  0.0049
+EXIT
