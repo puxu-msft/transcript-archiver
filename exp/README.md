@@ -61,10 +61,15 @@
 
 **为什么不靠 zstd 去重**：zstd 靠滑动窗口 LZ 匹配（level 19 窗口 8MB，开 `--long` 最多 128MB）；session 级重复散布在 GB 级解压数据里，窗口够不着，且 LZ 匹配长度/哈希链有上限，是「尽力找」而非「保证去重」。显式去重是 O(N) 语义去重，与距离无关，稳拿 99.8%。更关键：只有显式 ref 才能支撑冷热分离的**按 object 惰性解压**，纯大块 zstd 做不到「只解某一条」。
 
-**「睿智的 zstd」三手法**（rust 阶段）：
-1. **训练字典（zstd dictionary）**：message 池是海量小对象（本采样 9507 条唯一，单条几 KB），共享 system-reminder 模板/tool schema 措辞/JSON 键名。用 `zstd --train` 训字典，让每个小 object 独立解压却共享字典红利——既保 object 级惰性解压，又拿接近大块压缩的比率。
-2. **同型聚簇**：按单元类型/来源分组再压（message 一簇、tool schema 一簇、header 一簇、sse 各列成列），窗口内同构，匹配率最高。
-3. **窗口够用即可**：去重后单 session 唯一集合才 ~200MB，默认窗口足矣，无需 `--long`。跨距重复已被显式去重吃掉，不留给 zstd。
+**「睿智的 zstd」手法**（rust 阶段，按优先级）：
+1. **同型聚簇（首要）**：按单元类型/来源分组再压（message 一簇、tool schema 一簇、header 一簇、sse 各列成列），窗口内同构，匹配率最高。sseEvents 列式已是此思路。
+2. **全局共享字典（调和 session 独立 vs 跨 session 样板）**：跨 session 的公共样板（system-reminder 模板、tool schema、CLAUDE.md 措辞）在 41 个 session 各存一份是「只算 session 内去重」的代价。从全库训一个 zstd 字典（几百 KB）作**只读 sidecar**，每个 session 归档仍独立解压（连带小字典即可移走），不引入跨 session 硬依赖——以压缩字典而非去重引用的形式「跨 session 公共块存一次」，轻量且不破坏 session 独立性。比全局内容寻址去重轻得多，又拿回大部分跨 session 红利。
+3. **训练字典压小对象**：message 池是海量小对象（本采样 9507 条唯一，单条几 KB），字典让每个小 object 独立解压却共享共性红利，既保 object 级惰性解压，又拿接近大块压缩的比率。（与 2 可合并为同一字典。）
+4. **窗口够用即可**：去重后单 session 唯一集合才 ~200MB，默认窗口足矣，无需 `--long`。跨距重复已被显式去重吃掉。
+
+可选精化（收益待测，勿过度设计）：
+- **相似度排序**：簇内再按 minhash/simhash 把相似单元排相邻，最大化窗口内邻接冗余。
+- **字段级结构分解**：把 message 高熵正文与低熵结构分列（sseEvents 列式思路推广到 messages），让 zstd 面对更同构的流。
 
 **去重粒度 = message-level**（已定）：message 级显式去重已 99.8%，content-block 下沉边际收益极小（响应正文 ~5KB/entry，最终也压进结果），不值得复杂化抽取模型。
 
