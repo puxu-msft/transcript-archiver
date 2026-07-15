@@ -1,0 +1,281 @@
+//! object pool 分块策略：同型（按 [`crate::model::message::UnitKind`]）
+//! 聚簇 + 有界累积缓冲 + zstd 整块压缩落盘。
+//!
+//! 折中依据（plan.md §5.1，已记录 record-not-adopted）：
+//! - **不采用**「全池整体一次性 zstd」（PoC `analyze.py` 的
+//!   `units_msgpack_zstd` 做法，压缩比最高）：任何单个对象的读取都要
+//!   解压整个池，对 AC6 完整性校验命令和未来 O5 离线浏览工具不友好。
+//! - **不采用**「每对象单独 zstd」：小对象（消息体常几 KB）单独压缩会
+//!   因为 zstd 帧头开销 + 失去跨对象重复匹配，显著拉低压缩比。
+//! - **采用**：同型聚簇（最大化 zstd 窗口内同构命中）+ 有界分块（默认
+//!   8MB 未压缩阈值，见 [`crate::coldunit::format::DEFAULT_BLOCK_THRESHOLD_BYTES`]）
+//!   ，达到阈值立即落盘压缩、清空缓冲——单 block 内存峰值 = 阈值 + zstd
+//!   编码器状态，与 session 总大小无关（NFR2 内存有界的直接体现）。
+
+use std::collections::HashMap;
+
+use crate::dedup::hasher::ContentHash;
+use crate::model::message::UnitKind;
+
+/// 一个已落盘对象的定位信息：位于哪个 block、block 内的字节偏移与长度。
+///
+/// block 内采用「顺序追加 + offset/length 索引」（而非自定义分隔符/前缀
+/// 长度 framing）——因为不需要块内再解析定位，避免自定义分隔符转义问题
+/// （plan.md §5.1 已定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockLocator {
+    pub block_id: i64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// 单个 kind 的累积缓冲区：在被写入 zstd 落盘前，暂存该 kind 已抽取但
+/// 尚未 flush 的对象的 canonical msgpack 字节（顺序追加）。
+///
+/// **同批次未 flush 对象的完整字节比对性能路径**（plan.md §5 minor
+/// 修复）：sha256 桶命中时需要完整字节比对判等；若旧对象已经 flush 进某
+/// `object_block`，比对需要解压那一整块——在高重复度 session（心跳/
+/// keepalive 帧）下会造成同一块反复解压。缓解方式是：本缓冲区本身就是
+///「当前未 flush 的累积区」，天然保留着一份**未压缩**镜像，同批次内的
+/// 字节比对直接切片读取缓冲区即可，不需要解压任何东西；只有当命中对象
+/// 已经被之前的 flush 落盘（不在当前缓冲区）时，才需要走
+/// [`super::reader`] 的解压路径。
+pub struct KindBuffer {
+    kind: UnitKind,
+    /// 累积的原始字节（多个对象顺序拼接）。
+    buffer: Vec<u8>,
+    /// 阈值：`buffer.len()` 达到或超过该值时应该 flush。
+    threshold_bytes: usize,
+}
+
+impl KindBuffer {
+    pub fn new(kind: UnitKind, threshold_bytes: usize) -> Self {
+        Self {
+            kind,
+            buffer: Vec::new(),
+            threshold_bytes,
+        }
+    }
+
+    pub fn kind(&self) -> UnitKind {
+        self.kind
+    }
+
+    /// 追加一个对象的字节，返回它在缓冲区内的 `(offset, length)`（尚未
+    /// 落盘，block_id 由调用方在真正 flush 时才知道）。
+    pub fn append(&mut self, bytes: &[u8]) -> (u64, u64) {
+        let offset = self.buffer.len() as u64;
+        self.buffer.extend_from_slice(bytes);
+        (offset, bytes.len() as u64)
+    }
+
+    /// 是否已达到 flush 阈值。
+    pub fn should_flush(&self) -> bool {
+        self.buffer.len() >= self.threshold_bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// 供「同批次内字节比对」使用：按 offset/length 切片读取当前缓冲区
+    /// （尚未 flush）里的某个对象字节，不涉及任何解压。
+    pub fn slice(&self, offset: u64, length: u64) -> &[u8] {
+        let start = offset as usize;
+        let end = start + length as usize;
+        &self.buffer[start..end]
+    }
+
+    /// 取出当前缓冲区全部字节（用于 flush 落盘），并清空缓冲区。
+    pub fn take_buffer(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buffer)
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+/// 按 kind 管理多个 [`KindBuffer`] 的集合，供 `coldunit::writer` 统一调度。
+pub struct BlockBuffers {
+    buffers: HashMap<UnitKind, KindBuffer>,
+    threshold_bytes: usize,
+}
+
+impl BlockBuffers {
+    pub fn new(threshold_bytes: usize) -> Self {
+        Self {
+            buffers: HashMap::new(),
+            threshold_bytes,
+        }
+    }
+
+    pub fn buffer_mut(&mut self, kind: UnitKind) -> &mut KindBuffer {
+        self.buffers
+            .entry(kind)
+            .or_insert_with(|| KindBuffer::new(kind, self.threshold_bytes))
+    }
+
+    /// 列出当前已达到 flush 阈值的 kind（供调用方决定 flush 顺序）。
+    pub fn kinds_ready_to_flush(&self) -> Vec<UnitKind> {
+        self.buffers
+            .iter()
+            .filter(|(_, buf)| buf.should_flush())
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// 列出全部非空 kind（供收尾时 flush 剩余缓冲）。
+    pub fn kinds_non_empty(&self) -> Vec<UnitKind> {
+        self.buffers
+            .iter()
+            .filter(|(_, buf)| !buf.is_empty())
+            .map(|(k, _)| *k)
+            .collect()
+    }
+}
+
+/// 追踪已写入（含尚未 flush）对象的定位：`hash -> 定位信息`。
+///
+/// 区分两种状态：
+/// - 已 flush（落盘）：[`ObjectLocation::Flushed`]，指向真实的
+///   `object_block`。
+/// - 未 flush（仍在某个 [`KindBuffer`] 里）：[`ObjectLocation::Buffered`]，
+///   记录 kind + 缓冲区内 offset/length，供同批次字节比对直接切片读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectLocation {
+    Flushed(BlockLocator),
+    Buffered { kind: UnitKind, offset: u64, length: u64 },
+}
+
+/// object pool 的去重表：`hash -> ObjectLocation`。
+///
+/// 只存定位元数据（哈希 32 字节 + 定位信息几十字节），不常驻已压缩或
+/// 未压缩的完整对象内容（那些数据落在 [`KindBuffer`] 的缓冲区或已落盘的
+/// `object_block` 里）——因此这张表本身的内存占用 ≈ 唯一对象数 ×
+/// 定长元数据，PoC 实测唯一对象数千级，元数据几十字节，内存量级可忽略
+/// （NFR2）。用 `HashMap` 实现 O(1) 插入/查找，避免 O(N²) 退化。
+pub struct DedupTable {
+    locations: HashMap<ContentHash, ObjectLocation>,
+}
+
+impl DedupTable {
+    pub fn new() -> Self {
+        Self {
+            locations: HashMap::new(),
+        }
+    }
+
+    pub fn get(&self, hash: &ContentHash) -> Option<ObjectLocation> {
+        self.locations.get(hash).copied()
+    }
+
+    pub fn insert(&mut self, hash: ContentHash, location: ObjectLocation) {
+        self.locations.insert(hash, location);
+    }
+
+    /// 把某个哈希的定位从「缓冲区内」更新为「已 flush」（block flush 完成
+    /// 后调用）。
+    pub fn mark_flushed(&mut self, hash: &ContentHash, locator: BlockLocator) {
+        self.locations.insert(*hash, ObjectLocation::Flushed(locator));
+    }
+
+    pub fn len(&self) -> usize {
+        self.locations.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.locations.is_empty()
+    }
+
+    /// 遍历全部 `(hash, location)`——供 `coldunit::writer` 在收尾阶段
+    /// flush 剩余缓冲区、以及生成 `object_index` 落盘记录时使用。
+    pub fn iter(&self) -> impl Iterator<Item = (&ContentHash, &ObjectLocation)> {
+        self.locations.iter()
+    }
+}
+
+impl Default for DedupTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_buffer_append_and_slice_roundtrip() {
+        let mut buf = KindBuffer::new(UnitKind::Message, 1024);
+        let (off1, len1) = buf.append(b"hello");
+        let (off2, len2) = buf.append(b"world!");
+        assert_eq!(off1, 0);
+        assert_eq!(len1, 5);
+        assert_eq!(off2, 5);
+        assert_eq!(len2, 6);
+        assert_eq!(buf.slice(off1, len1), b"hello");
+        assert_eq!(buf.slice(off2, len2), b"world!");
+    }
+
+    #[test]
+    fn kind_buffer_should_flush_when_threshold_reached() {
+        let mut buf = KindBuffer::new(UnitKind::Tool, 10);
+        assert!(!buf.should_flush());
+        buf.append(b"12345");
+        assert!(!buf.should_flush());
+        buf.append(b"678901");
+        assert!(buf.should_flush());
+    }
+
+    #[test]
+    fn kind_buffer_take_buffer_clears_and_returns_bytes() {
+        let mut buf = KindBuffer::new(UnitKind::Message, 1024);
+        buf.append(b"abc");
+        let taken = buf.take_buffer();
+        assert_eq!(taken, b"abc");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn block_buffers_tracks_multiple_kinds_independently() {
+        let mut buffers = BlockBuffers::new(10);
+        buffers.buffer_mut(UnitKind::Message).append(b"12345678901"); // 11 bytes >= 10
+        buffers.buffer_mut(UnitKind::Tool).append(b"abc"); // 3 bytes < 10
+
+        let ready = buffers.kinds_ready_to_flush();
+        assert_eq!(ready, vec![UnitKind::Message]);
+
+        let non_empty = buffers.kinds_non_empty();
+        assert_eq!(non_empty.len(), 2);
+    }
+
+    #[test]
+    fn dedup_table_insert_and_get() {
+        let mut table = DedupTable::new();
+        let hash: ContentHash = [1u8; 32];
+        table.insert(
+            hash,
+            ObjectLocation::Buffered {
+                kind: UnitKind::Message,
+                offset: 0,
+                length: 10,
+            },
+        );
+        assert_eq!(table.len(), 1);
+        assert!(matches!(
+            table.get(&hash),
+            Some(ObjectLocation::Buffered { .. })
+        ));
+
+        table.mark_flushed(
+            &hash,
+            BlockLocator {
+                block_id: 1,
+                offset: 0,
+                length: 10,
+            },
+        );
+        assert!(matches!(table.get(&hash), Some(ObjectLocation::Flushed(_))));
+    }
+}
