@@ -1,0 +1,318 @@
+# copilot-api history.db 归档压缩器 — 实施计划（Plan）
+
+- 状态：**Reviewed**（GPT reviewer 对抗性复核后修订：blocker〔Phase 3 排除跨层分裂 session〕+ 4 major〔VACUUM 增量优先、AC5 端到端复核、Phase 4 真流式解压、验证/写顺序〕+ minor 已处理）
+- 依据规格：`docs/archiver/spec.md`（Accepted）
+- 依据实测：`exp/report/head2head-findings.md`、`exp/report/fork-structure-findings.md`、`exp/analyze.py`/`head2head.py`/`fork_structure.py`/`probe_msgblob.py`
+- 依据源码：`copilot-api-js/src/lib/history/`（尤其 `sqlite/schema.ts`、`sqlite/serialize.ts`、`sqlite/tier2-archive.ts`、`sqlite/tier1-migrate.ts`、`sqlite/tier1-compact.ts`、`sqlite/write.ts`、`normalize-message.ts`）
+- 口径：本文只谈 **how**（文件、步骤、依赖、测试、风险、验收）。目标/验收标准的权威定义在 spec；本文的验收判据均以 `AC#`/`FR#`/`NFR#` 编号引用 spec，不重复造词。
+
+## 0. 阅读现状后的关键澄清（非 gating，仅记录供实现参考）
+
+在读 `copilot-api-js` 源码后发现两处 spec 未展开的实现细节，记录在此，均**不改变 spec 的目标/验收边界**，只是 FR7「TIER-1 读取」的具体子情形：
+
+1. **TIER-1 并非总是「同 HOT schema 直读」**：`tier1-compact.ts` 会把 tier-1 session 的 heavy `entry_stages` 进一步搬到独立的**列式 seal 文件** `archive-t1-<session>.db`（与 tier-2 **同一套** `sealed_column`/`sealed_meta` 格式，只是文件名前缀 `t1` 而非 `t2`），并在 `archive.db` 里落一张 `tier1_locator(entry_id, session_id, seal_file, index_in_session)` 表做定位。因此归档器读 TIER-1 时要先查 `entry_stages` 是否还在（未 compact），若无则走 `tier1_locator` → seal 读适配层。注意：seal 读入口按格式（表存在性）**分派到 v1/v2 两套独立解码路径**（镜像 TS `readSealedEntry` → `readV1Entry`/`readV2Entry`，非「同一份解码逻辑」，v1=100-entry chunk、v2=列式稀疏列，两者格式差异必须各自实现）。
+2. **`response_sessions` 无 FK**，`entries_v2`/`entry_stages`/`req_msg`/`req_aux` 都有 `ON DELETE CASCADE`（`schema.ts:142-190`），但 `msg_blob`（`schema.ts:162`）和 `response_sessions`（`schema.ts:122`）都没有，需分别处置（FR5、spec 已定）。
+
+这两点已经在下面按 FR7/FR5 的既有条款展开为实现步骤，不是新决策，无需回主会话确认。
+
+## 1. Rust 项目脚手架（建议，供主会话/用户裁定）
+
+- **位置建议**：`./archiver/`（本仓库内，与 `docs/`、`exp/` 同级），单一 Rust crate（lib + bin），不建 workspace（体量目前不需要多 crate 拆分；lib.rs 暴露可测试内部 API，`main.rs` 只做 CLI 组装）。
+  - 备选：独立仓库。**不采纳**：本项目 docs/exp/plan 已在此仓库追踪，归档器与规格文档同生命周期，拆仓库增加评审/发布协调成本，收益不明显。record-not-adopted：若未来要独立发布/多语言消费，再拆分不迟。
+- **建议目录结构**：
+
+```
+archiver/
+  Cargo.toml
+  src/
+    main.rs                 # CLI 入口，薄封装
+    cli.rs                   # clap 子命令：dry-run / archive / verify / gc / vacuum / status
+    config.rs                # 冷却谓词阈值、内存上限、路径等配置
+    db/
+      hot.rs                 # HOT history.db 读（entry_stages + legacy head + req_aux）
+      tier1.rs                # TIER-1 archive.db 读（同 schema 直读 + tier1_locator 分支）
+      seal_reader.rs          # TIER-1/TIER-2 列式 seal 读适配层（v1 chunk + v2 columnar，复用同一份解码器）
+      connection.rs           # rusqlite 连接封装、PRAGMA、只读/读写模式
+    model/
+      entry.rs                # Entry / Stage / Attempt / Aux 内部表示（镜像 HistoryEntry 但只取归档需要的字段）
+      message.rs               # message/tool/system_block 语义单元类型
+    normalize.rs              # 易失标记（cache_control/ephemeral）剥离 + canonicalize（可复用/参照 normalize-message.ts 但做无损版）
+    dedup/
+      hasher.rs                # sha256 分桶 + 完整字节比对判等
+      object_pool.rs           # session 内去重表（增量维护，避免 O(N²)）
+    coldunit/
+      format.rs                # 冷单元容器格式定义 + format_version
+      writer.rs                # 写：分块 zstd + manifest + sse 列式
+      reader.rs                # 读：object 惰性解块 + manifest 重建
+      blocks.rs                # object pool 分块策略（见 Phase 2 设计）
+    sse.rs                     # sse 事件列式编解码
+    verify.rs                  # 无损校验（canonical 比对，FR4/NFR1 强制机制）
+    ledger.rs                  # 审计 ledger + 状态机（NFR6）
+    session_select.rs          # 冷却谓词 + session-atomic 批选择（FR3，镜像 coldSessionAtomicIds 语义）
+    merge.rs                   # 跨 HOT/TIER-1 分裂 session 合并（FR7）
+    delete.rs                  # 四闸门删除 + msg_blob 孤儿 GC + response_sessions 处置 + VACUUM（FR5）
+  tests/
+    fixtures/                  # 从真实库安全抽取的小型只读 sqlite 拷贝 + 边界 fixture
+    golden/                    # 真实 archive-t2-*.db / archive.db 的只读拷贝，供 seal 读适配层做 golden 测试
+    integration_*.rs
+  benches/                     # 可选：内存峰值/耗时基准（NFR2/AC5）
+```
+
+- **依赖清单**（均取 **最新稳定版**，勿凭记忆锁定版本号，用 `cargo add` 拉取）：
+
+| crate | 用途 | 备注 |
+|---|---|---|
+| `rusqlite`（features `bundled`, `blob`） | 读写 HOT/TIER-1/seal sqlite 文件 | `bundled` 避免系统 libsqlite3 版本漂移风险 |
+| `serde` + `serde_json`（**不启用** `preserve_order`） | JSON 解析与 canonical 化 | `serde_json::Value` 默认用 `BTreeMap` 存对象键，天然「key 排序」，`PartialEq` 天然是「array 顺序敏感、object 顺序不敏感」的 canonical 比较——直接对应 spec 的 canonical 语义，省一层手写 canon() |
+| `rmp-serde` | msgpack 编码去重单元 | 经 serde 通用数据模型 transcode `serde_json::Value`；Phase 1 需一个早期 spike 验证「1 vs 1.0」等数值边界在 transcode 后仍可辨（见 Phase 1 风险） |
+| `zstd`（crate，非 `zstd-safe`/`zstd-sys` 直用） | 分块压缩/解压 | 支持流式 `Encoder`/`Decoder`，用于 Phase 2 的分块写 + 解压守卫（限制最大解压尺寸，防解压炸弹/OOM） |
+| `sha2` | sha256 内容寻址 | |
+| `clap`（derive） | CLI | 子命令 dry-run/archive/verify/gc/vacuum/status |
+| `anyhow` + `thiserror` | 错误传播 | never-swallow-errors：库内用 `thiserror` 定义类型化错误，二进制层用 `anyhow` 加上下文 |
+| `tracing` + `tracing-subscriber` | 结构化日志 + 可观测 | NFR5：每 session 压缩比/去重率/碰撞数/耗时/内存峰值 |
+| `tempfile` | 原子写 | temp→fsync→rename，冷单元文件与 ledger 更新都要求崩溃安全 |
+| `fs2` | 进程级建议锁 | 防止归档器并发多实例同跑同一 history.db（NFR7 的应用层补充） |
+| `indicatif`（可选） | dry-run/进度展示 | 非核心，可延后 |
+| `proptest`（dev-dep） | 属性测试 | 配合 canonical 化/去重正确性做 fuzz 式往返测试，弥补 golden fixture 覆盖不到的数值/Unicode 边界 |
+| `assert_cmd` + `predicates`（dev-dep） | CLI 集成测试 | |
+
+未采纳：`duckdb-rs`/`arrow-rs`（PoC README 曾设想列式查询库）——**不采纳**，因 D2 已定不做在线读回/查询，sse 列式只需自定义紧凑二进制（offsetMs + 字典 + raw），不需要 parquet/duckdb 全套查询引擎，避免过度依赖（against 手搓的反面：这里反而是「战术性去掉不需要的重库」）。
+
+## 2. 阶段总览
+
+| Phase | 目标 | 是否触碰删源 | 可否 subagent 并行 | 依赖 |
+|---|---|---|---|---|
+| 0 | crate 脚手架 + 只读探测 CLI | 否 | 串行（第一个） | — |
+| 1 | HOT + legacy head 解析 → Entry 模型 + 无损往返验证（不去重、不删源） | 否 | 串行 | Phase 0 |
+| 2 | 去重核 + 冷单元格式（object pool 分块 + manifest + sse 列式 + 易失标记归一） | 否 | 串行（核心，建议不拆） | Phase 1 |
+| 3 | 强制校验闸门 + 删源四闸门 + msg_blob/response_sessions GC + VACUUM | 是 | 可与 Phase 4 并行（均依赖 Phase 2，互不依赖） | Phase 2 |
+| 4 | 遗留三层吸收（TIER-1 直读+seal 分支、TIER-2 seal v1/v2、跨层 session 合并） | 否（吸收本身不删源；吸收后回收复用 Phase 3 的删除闸门） | 可与 Phase 3 并行 | Phase 2 |
+| 5 | 审计 ledger + 幂等/可恢复 + 可观测收尾 + CLI 整合 | 触碰（调用 Phase 3 的删除路径） | 串行（收尾，依赖 3、4 都完成） | Phase 3, 4 |
+
+为何这样分：
+- Phase 0/1 先把「读」和「无损模型」打牢——这是后面一切正确性的地基，且完全无风险（不写、不删），可以快速迭代验证。
+- Phase 2 是压缩核心（FR2/D3），复杂度最高、内部强耦合（object pool、manifest、易失标记归一、sse 列式互相引用同一批数据结构），**不建议拆分给多个 subagent 并行**，避免接口漂移导致的返工成本（`41-subagent-economics`：清空上下文的双刃剑，核心模块拆太细返工代价更高）。
+- Phase 3（删源，危险操作）与 Phase 4（遗留吸收，只读到写冷单元，同样不碰删源直到复用 Phase 3 闸门）都只依赖 Phase 2 产出的「Entry 模型 → 冷单元」管线，代码层面彼此不相关，可并行分给两个 subagent。**但存在一条必须先落地的共享不变量（见 §6 blocker 修复）**：Phase 3 的 session 选择域**必须排除任何在 TIER-1/TIER-2 仍有残留数据的分裂 session**（约 24% session 属此类），把它们让渡给 Phase 4 的合并管线；否则 Phase 3 会对分裂 session 的 HOT 半部做不可逆删除、产生永久不完整归档。这条排除逻辑须在 Phase 2 出口冻结接口时一并定义为共享约束，并写进 Phase 3/4 两份 kickoff，才可安全并行派发。
+- Phase 5 把 ledger 接到 3/4 已完成的删除/吸收路径上，必须等两者都完成后串行收尾；但 ledger 的**接口/schema**建议在 Phase 2 收尾时就冻结（见 §3 Phase 2 出口条件），这样 Phase 3/4 并行开发时可以各自对着冻结接口写、不必等 Phase 5。
+
+## 3. Phase 0 — Crate 脚手架 + 只读探测 CLI
+
+**目标**：建立可编译、可测试的项目骨架；提供一个只读 CLI 子命令，能安全地对着 HOT/TIER-1/TIER-2 文件的**只读拷贝**跑基本统计（session 数、entry 数、各 stage 字节数），验证 rusqlite 连接、PRAGMA、依赖打通。
+
+**涉及文件**：`archiver/Cargo.toml`、`src/main.rs`、`src/cli.rs`、`src/config.rs`、`src/db/connection.rs`、`tests/fixtures/`（准备小型只读拷贝的脚本，见下）。
+
+**准备安全 fixture 的前置步骤**（必须先做，且是**只读**操作）：
+- 写一个一次性脚本（Python 或 sqlite3 CLI 均可，不进 crate）：用 `ATTACH DATABASE ... AS src`（只读 URI `mode=ro`）+ 按 `session_id` 选 2–3 个中小 session，把相关行 `INSERT INTO`（新建的空 sqlite 文件）导出，生成 `tests/fixtures/hot_small.db`、`tests/fixtures/hot_legacy.db`（含至少一个 legacy 无 stage 行的 entry）。
+- 同法对现网 `archive.db` 抽取一个小 TIER-1 session（含 `tier1_locator` 命中与未命中两种）到 `tests/fixtures/tier1_small.db` + 对应的 `archive-t1-*.db`（如果现网有已 compact 的 session；若没有，Phase 4 再补）。
+- 现网已存在 3 个真实 `archive-t2-*.db`（`~/.local/share/copilot-api/archive-t2-{16e7d83e,62bb32d1,7a99eb70}*.db`），**直接只读拷贝**（不缩减，体积可控，1.3–21MB）进 `tests/golden/`，作为 Phase 4 的 seal 读适配层 golden 测试输入（R5 要求的「真实 seal 文件」）。
+- 所有生成脚本必须显式 `mode=ro` 打开源库，不做任何写操作；产物用 `git add`（若不算太大）或至少记录生成命令，便于复现。
+
+**TDD 步骤**：
+1. 先写失败测试：`tests/scaffold_test.rs` 断言 CLI `archiver status --db tests/fixtures/hot_small.db` 能跑通并输出「session 数 ≥ 1」。
+2. 实现 `db/connection.rs`（只读打开 + PRAGMA `query_only=1`）+ `cli.rs` 的 `status` 子命令，跑通测试。
+3. 补内存/panic 安全测试：对一个**不存在的文件**、一个**损坏的 sqlite 文件**跑 `status`，断言返回可读错误而非 panic（never-swallow-errors 从第一行代码开始守）。
+
+**内存策略**：本阶段不涉及大数据处理，无特殊策略；但要在 `config.rs` 里落好「内存上限」配置项占位（Phase 2 才真正用到），避免后续改公共 CLI 参数形状。
+
+**风险**：fixture 抽取脚本若不小心写反 `ATTACH` 方向可能误写源库——用 `mode=ro` URI 强制只读连接从根本上堵住这个风险（sqlite 只读 URI 下任何写语句会直接报错，而不是静默失败）。
+
+**验收**：CLI 可对 fixture 跑通 `status`；损坏/不存在文件给出明确错误；`cargo test` 全绿。不对应任何 spec AC（纯基础设施），但是后续 AC 的前提。
+
+## 4. Phase 1 — HOT + legacy 解析 → Entry 模型 + 无损往返验证
+
+**目标**：镜像 `serialize.ts::assembleFullEntry`/`deserializeEntry` 的读法，把 HOT `entry_stages`（含 `request_group` 透明展开）+ legacy head `blob_gz` + `entries_v2` 标量 + `req_aux` 组装成内部 `Entry` 结构；**不做去重、不做冷单元、不删源**，只验证「解析后再序列化 = 语义等价于源」。这是 FR1 的落地 + AC1 的前置骨架。
+
+**涉及文件**：`src/model/entry.rs`、`src/model/message.rs`、`src/db/hot.rs`、`src/normalize.rs`（先只做 canonicalize，不做易失标记剥离——那是 Phase 2）、`src/verify.rs`（先写最小版：两个 `serde_json::Value` 的 canonical 比较）。
+
+**TDD 步骤**：
+1. **先写失败测试**（`tests/hot_roundtrip_test.rs`）：对 `tests/fixtures/hot_small.db` 里的每个 entry，读出全部 stage + legacy head + req_aux 原始 blob，解压 → `serde_json::Value`；用「解析到 Entry → 再转回 `serde_json::Value`」的结果与「原始 blob 直接解析」的结果做 canonical 比较（即 `serde_json::Value::eq`，因为 `Value` 默认 `BTreeMap` 已经是 canonical 语义），期望相等。先写这个测试（此时 `model/entry.rs` 还是空实现，测试必然失败）。
+2. 实现 `db/hot.rs`：按 `entry_id` 拉 `entry_stages`（展开 `request_group` 里的 member stages，镜像 `isRequestGroupStage`/`REQUEST_GROUP_STAGES` 逻辑）+ legacy head blob（无 stage 行时）+ `req_aux`（4 facet）。
+3. 实现 `model/entry.rs`：定义 `Entry { id, session_id, scalar 字段..., stages: Vec<StagePayload>, aux: Vec<AuxFacet> }`，`StagePayload` 保留原始 JSON 结构（不拆 message，Phase 1 阶段整份 stage 当一个不透明 JSON 树），支持「解析进来的字段 = 序列化出去时原样透传」（对齐 R3：未知列/未知字段透传不丢）。
+4. 跑通测试，迭代到全绿。
+5. 补边界 fixture 测试（对应 AC1 的边界要求，即使 Phase 1 还没做去重，也要在这里先确认「类型等价」这条底线在最基础的 JSON↔内部模型往返里成立）：大整数（超 i64 范围的整数字符串）、`-0`、组合 Unicode 字符（NFC/NFD 不同形式，确认我们**不**做归一化，往返后两种形式保持各自原样、不互相坍缩）。这些 fixture 手工构造成最小 JSON 片段放进 `tests/fixtures/edge_cases.json`，直接单元测试 `serde_json` 解析/序列化行为（不依赖 sqlite）。
+6. **spike（非独立任务，作为本阶段一个明确子步骤）**：验证 `rmp-serde` 对 `serde_json::Value` 的 transcode 在上述边界 fixture 上是否保真（尤其数值类型：`1` vs `1.0`、超大整数）。写一个独立单元测试 `tests/msgpack_numeric_spike_test.rs`：JSON→`Value`→msgpack→`Value`→JSON，比对。若发现 rmp-serde 对某类数值退化（例如统一转成 f64 丢精度），必须在 Phase 2 开工前定下缓解方案（例如大整数走字符串包装，或换用 `rmpv` 手工控制 int 变体）——这是 Phase 2 的输入条件，若测试失败，先在本阶段解决，不要带着已知精度 bug 进 Phase 2。
+
+**内存策略**：Phase 1 仍是「读单个 entry → 立即验证 → 丢弃」的流式模式，不缓存整个 session；`db/hot.rs` 按 entry 逐条查询而非一次性 `SELECT *`。真正的「session 级增量去重表」内存设计在 Phase 2。
+
+**依赖**：Phase 0（CLI/连接骨架、fixture）。
+
+**风险**：
+- `request_group` 展开逻辑理解有误 → 用 golden 往返测试兜底（若展开错，往返比较必然不等）。
+- schema 漂移（R3）：`entries_v2` 多次 `ALTER TABLE` 加列，若 fixture 只覆盖某个历史版本的列集合，可能漏测某些列。缓解：fixture 抽取时用 `PRAGMA table_info` 记录列全集，`model/entry.rs` 对未识别字段一律放进 `extra: serde_json::Map` 透传，而不是硬编码字段名逐一映射（宁可多包一层，不可丢字段）。
+
+**验收**（对应 spec）：为 AC1「语义等价」打地基（此阶段先验证「解析未去重」情形下的语义等价，AC1 真正验收在 Phase 2 完成去重后一起收口）；不对应可独立验收的 AC 编号，是 Phase 2 AC1 的必要前置。
+
+## 5. Phase 2 — 去重核 + 冷单元格式（核心）
+
+**目标**：实现 FR2 全部内容——message 级内容寻址去重（sha256 + 完整字节比对）、易失标记（cache_control/ephemeral）从哈希中剥离并无损归一、sse 列式、冷单元二进制容器（msgpack + zstd 分块）+ `format_version`。产出可独立解压验证的冷单元文件，但**尚不删源**。这是 D3/FR2/NFR1/NFR2 的核心落地，直接支撑 AC1（语义等价+边界 fixture）与 AC2（压缩比）。
+
+### 5.1 冷单元容器格式设计（§6 明确「由 plan 定」的部分）
+
+采用**单 SQLite 文件（每 session 一个）**而非自建二进制容器 + 索引库，理由：
+- 与 TS 既有 tier-1/tier-2 seal 精神一致（复用「SQLite 做壳、blob 列做重payload」的成熟模式），拿到事务性、崩溃安全（fsync 语义）、随手可查（`sqlite3` CLI 直接能看 meta/索引表）等免费能力，符合 battle-tested-over-hand-rolled。
+- 已经在依赖 `rusqlite`（读源库），复用同一套连接代码降低维护面。
+
+冷单元内部表设计：
+
+```
+cold_meta(k TEXT PRIMARY KEY, v TEXT)          -- format_version、session_id、created_at、source_tier(hot/tier1/tier2)、object_count、block_count 等
+object_block(block_id INTEGER PRIMARY KEY, kind TEXT, zstd_blob BLOB)   -- 见下方分块策略
+object_index(hash BLOB PRIMARY KEY, kind TEXT, block_id INTEGER, offset INTEGER, length INTEGER)  -- 定位到 block 内的 NDJSON/msgpack-frame 偏移
+manifest_entry(entry_id TEXT PRIMARY KEY, session_id TEXT, started_at INTEGER, ended_at INTEGER, model TEXT, status TEXT, source_tier TEXT, ...)  -- 镜像 entries_v2 关键标量，供审计/人工核对，不是查询索引（D2 不需要在线查询）
+manifest_stage(entry_id TEXT, stage TEXT, attempt_index INTEGER, skeleton_hash BLOB, created_at INTEGER, PRIMARY KEY(entry_id, stage, attempt_index))
+manifest_ref(entry_id TEXT, stage TEXT, attempt_index INTEGER, array_key TEXT, ref_index INTEGER, unit_hash BLOB, overlay_msgpack BLOB NULL, PRIMARY KEY(entry_id, stage, attempt_index, array_key, ref_index))
+sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
+sse_event(entry_id TEXT, attempt_index INTEGER, seq INTEGER, offset_ms INTEGER, type_id INTEGER, raw_hash BLOB NULL, raw_inline BLOB NULL, PRIMARY KEY(entry_id, attempt_index, seq))
+```
+
+要点：
+- **`object_index`/`object_block` 的分块策略**：唯一单元先按 `kind`（message/tool/system_block/skeleton/aux）分组（同型聚簇，最大化 zstd 窗口内同构命中——README 里验证过的「首要手法」），组内按首次出现顺序追加进一个累积缓冲，缓冲达到阈值（默认 **8 MB** 未压缩，可配置）就整体 zstd 压缩落一个 `object_block` 行，缓冲清空重新累积。`object_index` 记录每个 hash 落在哪个 block、block 内的字节偏移与长度（block 内用 msgpack framing，逐条前缀长度或者顺序追加+记录 offset/length 均可，选**顺序追加 + offset/length 索引**，因为不需要块内再解析定位、避免自定义分隔符转义问题）。
+  - 为什么不是「每 session 全体唯一对象拼一起整体一次 zstd」（PoC `analyze.py` 的 `units_msgpack_zstd` 做法，压缩比最高）：那样任何单个对象的读取都要解压整个池，对 AC6「完整性校验命令」和未来 O5 离线浏览工具不友好；D2 虽然不要求在线读回，但**审计/校验/未来离线工具**仍需要「按需只读一部分」的能力，不能为了多挤 1 位压缩比牺牲这个。
+  - 为什么不是「每对象单独 zstd」（最大惰性粒度）：小对象（消息体常几 KB）单独压缩会因为 zstd 帧头开销 + 失去跨对象重复匹配，显著拉低压缩比（这正是 README 里否定的「一把 JSON 压到底」反面——这里是反面的反面：压太细）。
+  - 分块（block）策略是两者之间的折中：同型聚簇 + 有界分块（默认 8MB，NFR2 内存有界的直接体现——单 block 内存峰值 = 未压缩阈值 + zstd 编码器状态，与 session 总大小无关）。**已记录 record-not-adopted**：「全池整体一次性 zstd」和「逐对象 zstd」两个方案，理由如上。
+- **manifest_ref 的 overlay 机制**（易失标记无损归一，FR2 要点）：去重判等前，先对 message/tool/system_block 递归剥离 `cache_control`/`ephemeral`（镜像 `normalize-message.ts::VOLATILE_KEYS` 的键集合，但我们的版本是**无损**的——剥离下来的 `(json_pointer_path, value)` 列表不丢弃，而是记进该 ref 位置的 `overlay_msgpack`，未含易失字段时该列为空节省空间）。重建时：先按 `unit_hash` 从 object pool 取出「干净」单元，再按 `overlay_msgpack` 把剥离的字段按路径贴回，得到与源字节 canonical 等价的原始单元。
+  - 剥离键集合：**沿用** `normalize-message.ts` 的 `VOLATILE_KEYS = {cache_control, ephemeral}`（有源码依据、有实测 30% 收益佐证），Phase 2 实现前需要在真实 fixture 上跑一遍确认没有遗漏的同类易失字段（若发现新的漂移字段，在实现里加一条注释说明依据，不要无根据扩大剥离集合）。
+  - **不对 aux（`req_aux` 的 rewrites/headers）做易失标记剥离**（spec 未提及 aux 有类似漂移问题，PoC 也未观测到）；但 aux 内容本身可能跨请求重复（同一份 rewrite 快照），**决定纳入同一套内容寻址去重**（作为 `kind="aux"` 的一等去重单元），因为 spec §FR2「aux 作为一等结构保留」没有明确排除去重，且 against-YAGNI 要求不要因为 spec 没写全就假设「不值得」。这是本计划的一个实现级扩展，记录在此供 reviewer 核对是否与 spec 意图一致（**非 gating**，如与用户理解有出入，请在评审时提出，成本是多一个 `kind`，风险很低）。
+- **sse 事件**：`type` 走字典表 `sse_type_dict`；`raw`（上游原始值，可能重复，如 keepalive 心跳的 raw 帧近乎恒定）走**同一套 object pool**（`raw_hash` 指向 object_index，`kind="sse_raw"`），而不是内联在 `sse_event` 行里——因为 README 已指出 keepalive/ping 等高频同型 raw 帧字典化/去重近乎免费，直接复用已有去重设施优于另建一套列式编码。极小 raw（如空/null）可以走 `raw_inline` 跳过 object pool 的索引开销（阈值可配置，如 <32 字节直接内联）。
+- **format_version**：`cold_meta` 存整数版本号；`coldunit/reader.rs` 读取时先查版本号分派对应的解码路径（NFR4 要求至少兼容上一大版本，Phase 2 只需定义好版本号字段和分派骨架，真正出现 v2 格式是未来的事，届时按此骨架加分支）。
+
+**涉及文件**：`src/dedup/hasher.rs`、`src/dedup/object_pool.rs`、`src/coldunit/{format,writer,reader,blocks}.rs`、`src/sse.rs`、`src/normalize.rs`（补齐易失标记剥离）、`src/verify.rs`（升级为「冷单元重建 vs 源」的完整 canonical 比较）。
+
+**TDD 步骤**（严格先写测试）：
+1. `tests/dedup_hasher_test.rs`：sha256 分桶 + 完整字节比对，构造两个不同内容但刻意选的（不追求真碰撞，只测「同 hash 分桶但字节不同」这一分支的正确统计），断言 collisions 计数正确、桶内比对逻辑正确。
+2. `tests/normalize_volatile_test.rs`：构造含 `cache_control` 在不同位置的两条「本质相同」消息，断言（a）剥离后两者 canonical 相等（哈希应相同）、（b）剥离出的 overlay 能把干净单元还原回各自原始字节。覆盖「消息里没有易失字段」（overlay 应为空）与「嵌套多层」两种情形。
+3. `tests/object_pool_incremental_test.rs`：断言去重表是增量维护（插入 N 个对象，内存/时间复杂度不因为已插入对象数增长而对新插入产生 O(N) 全表扫描——用 `HashMap<[u8;32], BlockLocator>` 实现，O(1) 插入/查找，测试断言用大 N（如 10 万条含 5 万重复）跑在合理时间内，而非真的做复杂度证明，作为回归护栏）。
+4. `tests/coldunit_roundtrip_test.rs`（核心）：对 `tests/fixtures/hot_small.db` 的每个 session，走「Phase 1 Entry 解析 → Phase 2 去重 → 写冷单元 → 读冷单元重建 → 与源 canonical 比较」全链路，断言逐 stage canonical 相等、碰撞数为 0。
+5. 边界 fixture（承接 Phase 1 的 `edge_cases.json`）：把边界 case 塞进一个假 session 走一遍完整冷单元往返，断言类型等价保持、不做文本/数值归一化（AC1 的边界 fixture 要求）。
+6. `tests/blocks_bounded_memory_test.rs`：构造一个人工大 session（例如生成 5000 条含大量重复内容的合成 message，总原始 JSON 若干十 MB），跑 dedup+写冷单元，用 `tests/support/mem_probe.rs`（读 `/proc/self/status` 的 `VmHWM` 或用 `jemalloc`/`dhat` 之类，选一个轻量方案，Linux 下 `/proc/self/status` 足够且零依赖）断言峰值内存不随合成数据总量线性暴涨到「全量加载」的量级（不是精确验证 4GB 上限——那是 AC5 对真实大 session 的验收，本阶段只做「分块策略确实生效」的回归护栏）。
+7. 用 `analyze.py` 的口径在 `tests/fixtures` 或抽样真实大 session 上跑对照，人工核对压缩比量级与 PoC 报告接近（非自动化断言，作为阶段收尾的人工核查项，AC2 的真正自动化验收留到 Phase 2 收尾对真实 top-3 session 跑一次集成检查，见下）。
+
+**内存策略**（NFR2/R2，本阶段最关键的非功能约束）：
+- object pool 的去重表本身只存 `hash → (kind, block_id, offset, length)`，**不**在内存里常驻已压缩或未压缩的完整对象内容（那些数据落盘在 block 里）；因此去重表内存 ≈ `唯一对象数 × 定长元数据`，PoC 实测 1445 条 entry 的 session 唯一对象数千级，元数据几十字节，内存量级可忽略。
+  - **完整字节比对的性能路径（minor 修复）**：sha256 桶命中时需拿旧对象原字节做完整比对;若旧对象已压进某 `object_block`,反复解压整块(≤8MB)在高重复度 session(心跳/keepalive 帧)下会造成同块反复解压。缓解：对**当前未 flush 的累积缓冲区**额外保留一份未压缩镜像用于同批次内字节比对(缓冲区本身已有界,不违反内存策略);已 flush 落盘的旧对象命中时才解压对应块。Phase 2 收尾的阈值敏感性测试顺带测「高重复度 session 的解压重放次数」。
+- object_block 缓冲区有界（默认 8MB 阈值，可配置），达到阈值立即落盘压缩、清空缓冲，不随 session 总大小增长。
+- sse 列式同理：按 block 累积落盘，不整 session 缓存全部 sse 事件。
+- 解压侧（`verify.rs`/`reader.rs`）用 zstd 流式 `Decoder` + 显式最大输出尺寸守卫（镜像 Python PoC 的 `max_output_size=512MB` 思路，防解压炸弹/意外的巨大 legacy blob 拖爆内存）。
+
+**依赖**：Phase 1（Entry 模型、Phase 1 spike 结论——若数值 transcode 有精度问题，本阶段落地前必须已有缓解方案）。
+
+**风险**：
+- 易失标记剥离集合不全（还有别的逐轮漂移字段未被发现）→ 缓解：Phase 2 收尾对真实大 session 跑一次「剥离前后唯一对象数变化」的量化检查，对照 `fork-structure-findings.md` 的 ~30% 数字，若差距过大（比如剥离后收益远低于 30%），说明可能还有别的漂移字段没抓到，需要回头排查（非阻塞，先记录，可在 Phase 2 收尾时决定是否需要额外一轮源码核实）。
+- 分块阈值（8MB）是本计划的经验默认值，不是实测最优值——收尾时应在 Phase 2 出口用真实 top-3 session 跑一次「阈值敏感性」粗测（试 4MB/8MB/16MB 三档看压缩比差异），把结论和最终选定阈值记入代码注释，避免这个数字变成没有依据的魔法数。
+
+**Phase 2 出口条件（供 Phase 3/4 并行开工的冻结接口）**：
+- `coldunit::writer::write_cold_unit(session: &AssembledSession) -> ColdUnitHandle` 与 `coldunit::reader::read_cold_unit(path) -> AssembledSession` 的函数签名冻结。
+- `ledger` 模块需要的字段集合（session_id、冷单元路径、字节数、校验结果、状态机状态、删源时间）作为一个 `LedgerRecord` 结构体在本阶段末尾定义（哪怕 Phase 5 才实现存储），供 Phase 3/4 依赖同一类型不必等 Phase 5。
+
+**验收**（对应 spec）：
+- **AC1**（部分）：抽样 session 归档后语义等价（canonical 比对通过，碰撞数 0），含边界 fixture。
+- **AC2**：对 exp/ 采样 top-3 session（含 1445 条超大会话）整体压缩比 ≥ 20×，且优于 v2 列式+LDM——本阶段收尾必须实际拿真实 top-3 session（`exp/analyze.py --sample 3` 定位到的那几个 session id，与 `head2head-findings.md` 表格一致）跑一次真实集成测试（不是 fixture，是**只读**指向真实 history.db 或其安全拷贝），产出压缩比数字，写入测试输出或一份小结，作为可复现的验收证据。
+
+## 6. Phase 3 — 强制校验闸门 + 删源四闸门 + GC + VACUUM
+
+**目标**：落地 FR4（强制无损校验，不可关闭）+ FR5（安全移除+空间回收）的完整删除流水线：dry-run → 强制校验 → 显式确认 → 冷单元已持久化，四闸门俱全才真正删源；删源后处理 `msg_blob` 孤儿 GC、`response_sessions` 处置、事务内级联删除、VACUUM。
+
+**涉及文件**：`src/verify.rs`（补齐为「删除前必过」的强制闸门，不提供绕过开关）、`src/delete.rs`、`src/session_select.rs`（FR3 冷却谓词 + session-atomic 选择，镜像 `coldSessionAtomicIds` 语义）、`src/cli.rs`（接入 `dry-run`/`archive --confirm` 子命令）。
+
+**TDD 步骤**：
+1. `tests/session_select_test.rs`：构造含「部分冷却+部分未冷却」的 fixture session，断言冷却谓词只挑 `MAX(started_at) < cutoff` 且无活动的 session，且是 **session-atomic**（一个 session 的 entry 要么全选要么全不选，镜像 `coldSessionAtomicIds` 的「一个 session 集齐再判断是否够 batch」逻辑）。
+2. **`tests/session_select_exclude_split_test.rs`（blocker 修复，共享不变量）**：构造一个「HOT 侧已冷却、但同 `session_id` 在 TIER-1(`archive.db` 的 `entries_v2`/`tier1_locator`)或 TIER-2(`archive-t2-*.db`)仍有残留」的分裂 session fixture，断言 Phase 3 选择器**不会选中它**（用一次 `NOT EXISTS` 跨库查询排除）。理由：若选中，Phase 3 只读到 HOT 部分、canonical 校验只验这半，会通过并不可逆删除 HOT 源，而 TIER-1 残留使该 session 永久不完整（违反 G5/FR7、静默数据损坏）。**分裂 session 完全让渡给 Phase 4 的合并管线处理，Phase 3 只处理三层中仅存于 HOT 的完整 session。** 这条排除是 Phase 3/Phase 4 的**共享不变量**（见 §2），必须在 Phase 2 出口冻结接口时一并明确，否则两个 subagent 各自「干净上下文」独立实现都不会主动想到这个跨表检查。
+2. `tests/dry_run_test.rs`：对 fixture 跑 `dry-run`，断言报告的「将删除 entry/session 范围 + 预计回收空间」**包含** msg_blob 孤儿行的预估字节（FR5 明确要求，否则系统性偏小）；断言 dry-run 不改变任何文件（跑完后源库与冷单元目录字节不变，用文件 hash 或 mtime 断言）。
+3. `tests/verify_gate_test.rs`：人为构造一个「验证会失败」的场景（篡改冷单元内容或注入一个 Entry 解析 bug），断言：校验失败 → 不删除源 → 返回明确错误（不是静默跳过）。
+4. `tests/delete_pipeline_test.rs`（核心，危险操作，只对**拷贝**跑）：
+   - 复制 `tests/fixtures/hot_small.db` 到临时目录；跑完整流水线（select → 写冷单元（含内部校验）→ **强制 verify 闸门**（重建 ≡ 源，此时冷单元已存在，才可校验）→ 显式确认 → 事务删除 `entries_v2`（级联验证 `entry_stages`/`req_msg`/`req_aux` 确实被级联清掉）→ `GC_ORPHAN_MSG_BLOB_SQL` 等价 SQL → `response_sessions` 孤儿处置 → `PRAGMA wal_checkpoint(TRUNCATE)` → 空间回收）。
+   - **空间回收策略（major 修复）**：HOT `history.db` 已启用 `auto_vacuum=INCREMENTAL`（核实 `connection.ts:64`），上游 `tier1-compact.ts` 收尾也只跑 `PRAGMA incremental_vacuum`。**默认复用增量回收**（`PRAGMA incremental_vacuum`，无需整库排他重写、磁盘/内存开销远小于全量 VACUUM，贴合资源受限硬约束）;全量 `VACUUM` 仅作运维手动兜底子命令,且执行前**必须做磁盘余量前置检查**（剩余磁盘 ≥ 源库大小 × 1.2 才允许,否则报错而非硬跑到 ENOSPC——真实 history.db 16GB,全量 VACUUM 需约等大小临时空间）。record-not-adopted：默认全量 VACUUM——不采纳,理由如上。
+   - 断言：删除前后 `msg_blob` 孤儿计数下降到 0（对该 session 相关的 hash）；`response_sessions` 中指向已删 session 的行被清理（或者若选择「不清理，理由无害」则改为断言这条路径被显式记录而非默默留着——**决定**：直接清理更彻底且与 msg_blob 孤儿处置同构，采用「删除已归档 session 对应的 response_sessions 行」而非「记录不清理」，因为清理成本等同 GC 一行 SQL，不采纳「不清理」选项，理由：既然要做，做干净的更符合 long-term-wins，不因为「无害」就不做该做的清理）；VACUUM 后文件实际字节数变小（断言新文件大小 < 删除前，非空判断即可，不要求精确数值）。
+   - 断言四闸门缺一不可：分别只做「dry-run」「校验通过但未显式确认」「确认了但冷单元还没落盘完成（模拟半途中断）」三种半途状态，断言这三种情况下真实 `entries_v2` 行都还在（未被删除）。
+5. `tests/vacuum_lock_test.rs`（**非条件性最小版**，major/minor 修复）：用 rusqlite 开第二连接持有写锁，断言增量回收/删除在检测到并发写锁时返回明确错误而非静默继续或损坏（R1 的代码级最小防线；「维护窗口执行」是运维流程,代码强制不了,但至少不能在冲突时装作没事）。更极端的并发场景可条件性跳过,但这个最小版必测。
+
+**内存策略**：删除路径本身操作的是行级 DELETE/GC 语句，不涉及大对象加载；批量删除按 session 分批（镜像 `evictBucket`/`migrateEntriesToTier1` 的「分批处理避免长事务」思路），单事务只处理一个 session 的删除，不会因超大 session 而拉长事务持锁时间过久（R1）。
+
+**依赖**：Phase 2（`coldunit::writer`/`reader`、`LedgerRecord` 类型定义）。
+
+**风险**：
+- **R1 WAL 长事务**：分 session 短事务缓解；FR6 要求 TS 分层已禁用（运行前置条件检查——`archiver` 启动时可选做一次「探测 history_meta 是否还有 TS 侧活跃标记」的软检查，若检测不到则只能靠文档提醒运维先禁用 TS 分层，不强行阻断，因为「TS 是否禁用」不是本库能可靠探测的运行时状态）。
+- **R4 误删（唯一副本）**：四闸门 + 前述半途中断测试是主要防线；此外测试库全部用**拷贝**跑，绝不对开发者机器上的真实 `history.db` 跑删除测试。
+- VACUUM 需要整库排他访问，测试环境要注意不要与其它测试并发跑同一临时文件。
+
+**验收**（对应 spec）：
+- **AC3**：dry-run 准确预告删除范围+回收空间（含 msg_blob 孤儿）；实删事务内完成；校验未过不删；VACUUM 后文件实际变小。
+- **AC4**：删源四闸门齐备；ledger 状态机可从中断点重入（本阶段先验证「四闸门缺一不可」，真正的「ledger 状态机重入」留到 Phase 5，因为 ledger 存储实现在 Phase 5，本阶段只需保证 delete 流程的每一步都是幂等可重跑的原语，不依赖还不存在的 ledger 存储）。
+
+## 7. Phase 4 — 遗留三层吸收
+
+**目标**：落地 FR7——读 TIER-1 `archive.db`（含 `tier1_locator` 分支到 `archive-t1-*.db` 列式 seal）+ TIER-2 `archive-t2-*.db`（`sealed_column`/`sealed_meta` v1/v2）+ 跨 HOT/TIER-1 分裂 session 合并，统一进 Phase 2 的去重管线重归档。
+
+**涉及文件**：`src/db/tier1.rs`、`src/db/seal_reader.rs`、`src/merge.rs`。
+
+**TDD 步骤**：
+1. `tests/seal_reader_v2_golden_test.rs`：对 `tests/golden/archive-t2-*.db`（真实文件的只读拷贝）跑读适配层，反序列化出若干 entry，与——**关键**——同一批 session 若仍存在于 HOT（`1a1428a4`/`e6ffc6de` 两个大 session 目前还在 HOT，尚未被 TS seal，可用它们手动触发一次 TS 侧 seal 生成新鲜 golden，或直接找现网已 seal 的 3 个 session 反查其 HOT 侧是否还有残留数据）比对，若 HOT 侧数据已被 TS 级联删除（`spec.md` §R1 标注的已知情况），退化为「读出来的字段类型正确、结构完整、无 panic」的弱校验 + 人工抽查几条消息内容是否合理（非自动化强校验，记录这一限制，与 head2head-findings 里「未做的铁证对照」呼应，风险已知且已在 spec R5 记录）。
+2. `tests/seal_reader_v1_test.rs`：v1 chunk 格式目前现网未必有实例（`SEAL_FILE_RE` 同时兼容 `archive-NNNN.db` 老格式；现网确实存在 `archive-0001..0007.db`，这批就是 v1 遗留！可直接作为 v1 golden fixture 只读拷贝）。断言按 `sessionId` + `indexInSession` 能正确定位到 `V1_CHUNK_SIZE=100` 的分块并解出 entry。
+3. `tests/tier1_direct_read_test.rs`：对 fixture `archive.db`（未 compact 的 session）直接读 `entry_stages`，复用 Phase 1 的 HOT 读逻辑（应该是同一份代码路径，因为 schema 相同——这里的 TDD 重点是断言「TIER-1 直读」和「HOT 读」共享同一个函数，不要重复实现）。
+4. `tests/tier1_locator_branch_test.rs`：对已 compact 的 session（`tier1_locator` 命中），断言正确跳转到对应 `archive-t1-<session>.db` 走 seal 读适配层（复用第 1 步同一份解码器，只是文件名前缀不同）。
+5. `tests/session_merge_test.rs`（核心）：构造一个人为「同一 session_id 部分 entry 在 HOT、部分在 TIER-1」的 fixture，断言合并后的 entry 集合 = 两侧并集、无重无漏（对应 AC7 的合并正确性要求），且合并后走 Phase 2 去重管线产出的冷单元回读等于两侧原始数据的语义并集。
+6. 吸收后回收：断言吸收完成、校验通过后，原遗留文件（`archive.db` 中已重归档的行、`archive-t2-*.db` 文件）可以按 Phase 3 的删除闸门回收（复用同一套四闸门，不是另起一套删除逻辑）。
+
+**内存策略（major 修复——不要误读上游为「流式」）**：核实上游 `tier2-archive.ts::readV2Entry` 实为 `zstdDecompressSync(...)` **一次性把整列解压进一个 Buffer**（只是不再把整列 `.toString()`，仅在目标行处切片），**并非流式、非内存有界**。当前真实 seal 文件最大仅 20.9MB，风险小；但 history.db 已 16GB，不能排除未来某 session 的 seal 列长到 GB 级。故 Rust 侧**要做真正的改进而非镜像**：用 `zstd::stream::Decoder` **增量读取**，边解压边扫 NDJSON 行边界，定位到目标行即提前 `break`，不缓冲整列。列为 Phase 4 一条独立 TDD：对人工构造的大 column 做内存峰值断言（峰值 ≪ 整列解压尺寸）。
+
+**依赖**：Phase 2（复用去重管线与冷单元写入）。可与 Phase 3 并行（两者都只依赖 Phase 2，互不依赖）。
+
+**风险**：
+- **R5**（已在 spec 标注）：TIER-2 seal 读适配层必须用真实 seal 文件做 golden 测试——本计划已把现网真实文件纳入 fixture 来源，覆盖 v1（`archive-000N.db`）与 v2（`archive-t2-*.db`）两种真实格式，风险缓解到位。
+- 跨层合并的「去重范围」问题：FR2/N4 强调「session 内去重、不做跨 session 全局去重」，合并后的完整 session 在去重时应视为**一个** session（HOT 那部分 + TIER-1 那部分的 entry 合到一起去重），这是 D5 修复分裂 session 的本意，不是新决策，只是实现时要注意「合并」发生在「去重」之前，不要先分别对两半各自去重再拼接（那样会丢失跨 HOT/TIER-1 边界的重复消除机会，违背 FR7 的「消除旧格式技术债」目标）。
+
+**验收**（对应 spec）：
+- **AC7**：能读取 TIER-1/TIER-2 并无损重归档；跨 HOT/TIER-1 分裂 session 合并为完整 session（entry 集合=并集，无重无漏）；吸收后遗留文件校验通过后回收。
+
+## 8. Phase 5 — Ledger、幂等/可恢复、可观测收尾
+
+**目标**：落地 NFR5（可观测）+ NFR6（幂等/可恢复）：持久化审计 ledger（`session → 冷单元路径/字节/校验结果/状态机状态/删源时间`），状态机 `archiving → archived-not-deleted → deleted`，支持中断重入；每 session 输出压缩比/去重率/碰撞数/耗时/内存峰值；把 Phase 3（删除）与 Phase 4（吸收）都接到 ledger 状态机上；CLI 整体收尾（`status`/`resume` 子命令）。
+
+**涉及文件**：`src/ledger.rs`（用独立小 sqlite 文件持久化，例如 `archiver-ledger.db`，避免混进 HOT/冷单元；表设计 `ledger(session_id PK, cold_unit_path, bytes, verify_result, state, archived_at, deleted_at, source_tiers)` ）、`src/cli.rs`（`resume`/`status` 子命令）、把 `delete.rs`/`merge.rs` 的每一步改为「先查 ledger 当前状态，跳过已完成的步骤」。
+
+**TDD 步骤**：
+1. `tests/ledger_state_machine_test.rs`：断言合法状态转移（`archiving→archived-not-deleted→deleted`）与非法转移（如直接从 `archiving` 跳到 `deleted`）被拒绝。
+2. `tests/idempotent_resume_test.rs`（核心）：模拟「归档流程在 `archived-not-deleted` 状态后进程被杀」，重跑归档器，断言：不重复写冷单元（已存在的判断为幂等跳过）、能继续走到 `deleted`、最终结果与「一次性跑完」等价。对 Phase 3 的 delete 流程、Phase 4 的吸收流程各测一次（覆盖两条并行开发出来的路径都正确接上 ledger）。
+3. `tests/observability_test.rs`：断言每 session 归档后产出的报告结构包含压缩比、去重率、碰撞数、耗时、内存峰值字段（数值本身不强断言，断言字段存在且类型合理，例如压缩比 > 1）。
+4. CLI 收尾集成测试：`archiver status` 能列出 ledger 里各 session 的状态；`archiver resume` 能对处于中间状态的 session 继续推进。
+5. **`tests/e2e_ac5_benchmark`（major 修复——AC5 端到端复核）**：AC5（≤5min / ≤4GB RSS）在 Phase 2 只对孤立「压缩核」路径测过;但真实归档一次会叠加 Phase 3 的**第二次**强制 canonical 校验(写入时内部校验 + 删除前闸门校验)+ Phase 5 的 ledger 读写。故在收尾对真实 top-3 session 跑一次**完整流水线**(select→写冷单元→强制 verify→确认→删除→ledger)的端到端计时+内存基准(`--release`,`/usr/bin/time -v` 或 `/proc/self/status` VmHWM 采样),作为 AC5 的最终验收证据,而非只信 Phase 2 阶段数字。此为一次性基准+记录,不进 CI 单测。
+
+**内存策略**：ledger 本身是小型元数据表，无特殊内存考量；本阶段不引入新的大数据处理路径。
+
+**依赖**：Phase 3、Phase 4（都需完成，串行收尾）。
+
+**风险**：
+- Phase 3/4 并行开发时，若各自对「什么算完成」的判断标准没有对齐 ledger 的状态定义，接入时可能出现语义缝隙（例如 Phase 4 的「吸收完成」是否等同 Phase 3 语境下的「archived-not-deleted」）——缓解：Phase 2 出口条件里已冻结 `LedgerRecord` 类型，Phase 3/4 在各自阶段内部就应该按这个类型的字段命名思考「我这一步对应哪个状态」，减少 Phase 5 集成时的返工。
+- 幂等重入的测试覆盖面：中断点可能出现在任意步骤之间（写冷单元中途、删源事务中途、GC 中途），不可能穷举所有中断点；缓解：优先覆盖「两个阶段边界」（写完冷单元但未删源、删完主库但未 GC、GC 完但未 VACUUM）这几个业务上有意义的中断点，而不是随机字节级中断。
+
+**验收**（对应 spec）：
+- **AC4**（补完 Phase 3 未覆盖的部分）：ledger 状态机可从中断点重入。
+- **NFR5**：可观测输出齐备。
+- **NFR6**：幂等/可恢复。
+
+## 9. 跨阶段的非功能验收落点（避免遗漏）
+
+| 非功能需求 | 落点 |
+|---|---|
+| NFR1 无损（sha256+完整字节比对） | Phase 2 §5 TDD 步骤 1 |
+| NFR2 性能与内存有界 | Phase 2 §5「内存策略」+ Phase 2 出口的阈值敏感性粗测；AC5 的「单 session ≤5min、峰值≤4GB」需要在 Phase 2 收尾（压缩核已就绪）对 exp 最大档 session 跑一次真实计时+内存基准（用 `benches/` 或一个带 `--release` 的集成测试脚本，配合 `/usr/bin/time -v` 或 `/proc/self/status` 的 `VmHWM` 采样） |
+| AC5 具体数值 | Phase 2 收尾先测「压缩核」孤立路径；**AC5 的最终验收在 Phase 5 的端到端基准**（select→写→双重 verify→删除→ledger 完整流水线，见 Phase 5 步骤 5），避免只信孤立路径数字漏掉集成开销回归。均为一次性基准+记录到 `docs/archiver/` 下，不进 CI 单测（跑分钟级、几百 MB～GB 级数据） |
+| NFR3 归档持久性+第四闸门（冷单元已落持久存储） | Phase 3 delete pipeline 的「确认」之后、「删源」之前插入一步显式检查（例如 fsync 后的文件存在性+可重新读出校验一次，作为「已落持久存储」的操作化定义——这是本计划对 spec「已落持久存储」的具体化解释，若与用户理解的「持久存储」不同（例如用户设想的是「已同步到异地备份」），需要在评审时确认；本计划默认解释为「本机文件系统 fsync 落盘且可重读校验」，**未包含**异地备份，因为 spec 未提及备份目标位置，这是一个待确认的小缺口，非阻塞，先按最小合理解释实现） |
+| AC6 完整性校验命令 + 格式版本兼容 | Phase 2 的 `object_index`/`sha256` 天然支持逐 object 校验；`format_version` 分派骨架已在 Phase 2 建好；Phase 5 的 CLI 收尾补一个 `archiver verify-integrity <cold-unit>` 子命令 + 一个「人为损坏一个 block 再跑校验」的测试 |
+| NFR7 并发安全 | Phase 0 的 `fs2` 建议锁 + Phase 3 的短事务分批 + FR6 的运行前置检查 |
+
+## 10. 待确认的小缺口（非阻塞，供评审/用户确认）
+
+以下几点是实现细节层面的假设，均不改变 spec 的目标/验收边界，按`deliver-something-when-blocked`原则先给出最小合理假设继续推进，评审时请重点看这几条是否与预期一致：
+
+1. **aux 是否纳入内容寻址去重**（本计划 §5 决定「纳入」）——spec FR2 未明确排除，本计划按 against-YAGNI 精神纳入，成本低（多一个 `kind`）。
+2. **response_sessions 处置策略**（本计划 §6 决定「直接清理」而非「记录不清理」）——spec FR5 原文列了两个选项「删除…或明确记录不清理」，本计划选了更彻底的一个。
+3. **NFR3「已落持久存储」的操作化定义**（本计划 §9 解释为「本机 fsync+可重读校验」，不含异地备份）——spec 未指定备份目标，按最小合理范围实现。
+4. **object block 阈值 8MB** 是经验默认值，Phase 2 收尾会用真实数据做敏感性粗测但不是穷举最优化，最终数字会记入代码注释供后续调优。
+
+## 11. 未采纳方案记录（record-not-adopted 补充，本计划新增的，spec 已有的不重复）
+
+- **独立仓库存放 rust crate**：不采纳，理由见 §1。
+- **冷单元容器用自建二进制框架而非 SQLite**：不采纳，理由见 §5.1。
+- **object pool 用「全池整体一次性 zstd」或「逐对象 zstd」**：均不采纳，理由见 §5.1（分块折中）。
+- **duckdb-rs/arrow-rs 做 sse 列式**：不采纳，D2 不需要在线查询，自定义紧凑格式已足够，见 §1 依赖清单说明。
