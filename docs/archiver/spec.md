@@ -1,7 +1,7 @@
 # copilot-api history.db 归档压缩器 — 规格说明（Spec）
 
-- 状态：草案 v2（基于源码核实 + 用户两项决策 + 头对头实测重写；待评审 → 待用户确认）
-- 关联：`exp/`（PoC 与三轴量化）、`exp/report/head2head-findings.md`（压缩核实测）、`spec-review-disposition.md`（评审处置）
+- 状态：草案 v3（v2 基础上：用户确认吸收三层遗留数据、压缩核理由深化为会话 DAG 拓扑论证、处理复审次要项；待终审 → 待用户定稿）
+- 关联：`exp/`（PoC 与三轴量化）、`exp/report/head2head-findings.md`（压缩核实测 + windowLog 对照）、`exp/report/fork-structure-findings.md`（会话 DAG 结构验证）、`spec-review-disposition.md`（评审处置）
 - 上游源码事实：`/home/xp/src/copilot-api-js`（copilot-api 权威实现）
 - 口径：本文只谈 **what & why**（问题、意图、验收），实现细节（how）留给 plan。
 
@@ -9,7 +9,8 @@
 
 - **D1 定位**：本工具是一个**独立 rust CLI**，**完整替换** copilot-api-js 内置的 TS 四段降温归档（HOT→TIER-1→TIER-1列式→TIER-2 seal 全部下线）。不是与之并行或插件化。
 - **D2 读回**：归档后**不需要在线读回**。接受已归档 session 对会话续接（conversation-rebuild）、archive 视图 list/search 失效。已归档数据的浏览/检索由**另一独立离线工具**承担，不在本 spec 范围。
-- **D3 压缩核**：**显式 message 级内容寻址去重**（非 session-group 列式+LDM）。实测依据：见 §7。
+- **D3 压缩核**：**显式 message 级内容寻址去重**（非 session-group 列式+LDM）。本质依据：会话是分叉 DAG（forks=reqs−1，实测每个请求都与相邻请求分叉），message 是 DAG 节点，内容寻址 = 重建 DAG、共享节点只存一份，不管分叉/顺序/距离；LDM 等字节局部性方案结构上折不掉跨分叉/跨独立流重复。见 §7。
+- **D4 遗留数据**：**吸收三层遗留数据**。归档器输入源不止 HOT `history.db`，还要读 TIER-1 `archive.db` 与 TIER-2 `archive-t2-*.db`（TS seal 格式），统一用新压缩核重归档，消除旧格式技术债、修复被 TS 系统分裂的 session。见 FR7。
 
 ## 1. 背景与问题
 
@@ -30,6 +31,7 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 - G4 **安全移除并回收空间**：校验通过后从主库删除源数据（含 msg_blob 孤儿 GC + VACUUM 回收文件空间），使 history.db 实际变小。
 - G5 **session 独立**：每个冷单元自包含、可单独移走/迁移/删除，不与其他 session 硬耦合。
 - G6 **替换 TS 分层**：接管 copilot-api-js 的归档职责；TS 侧内置分层触发（reaper 的 migrate/compact/seal）下线，避免双写竞态。
+- G7 **吸收遗留数据**：读取并统一重归档现有三层遗留数据（HOT / TIER-1 `archive.db` / TIER-2 `archive-t2-*.db`），消除旧格式技术债、修复被 TS 分裂的 session（D4）。
 
 ### 非目标
 - N1 不改变 copilot-api 的**在线写入**路径与 history.db 写入 schema。
@@ -52,7 +54,9 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 ## 4. 功能需求
 
 ### FR1 归档源与无损边界（G2/G3）
-- 归档器**只读 `entry_stages`（全 stage 行，透明展开 request_group）+ legacy head `blob_gz` + `entries_v2` 标量 + `req_aux`**。
+- 归档器读取源分两类：
+  - **HOT** `history.db`：`entry_stages`（全 stage 行，透明展开 request_group）+ legacy head `blob_gz` + `entries_v2` 标量 + `req_aux`。
+  - **遗留三层**（D4/FR7）：TIER-1 `archive.db`（同 schema，同上读法）+ TIER-2 `archive-t2-*.db`（TS seal 列式格式，需专门读适配层反序列化回 entry）。
 - **明确不读** `msg_blob`/`req_msg`：源码核实它们是**有损派生搜索索引**（`normalize-message.ts` 剥离 cache_control / system-reminder、canonical 去噪），非 message 权威源。权威源是 `entry_stages`（`serialize.ts`），为其严格超集。忽略 msg_blob/req_msg 可无损重建全部 message 原文。
 
 ### FR2 冷单元（G2/G5/D3）
@@ -74,8 +78,16 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 - 校验通过后，在事务内删除 `entries_v2`（级联 `entry_stages`/`req_msg`/`req_aux`，均 `ON DELETE CASCADE`）。
 - **msg_blob 孤儿 GC**：msg_blob 无 FK，删 req_msg 不级联它。删除后须显式跑 `DELETE FROM msg_blob WHERE NOT EXISTS(SELECT 1 FROM req_msg WHERE hash=msg_blob.hash)`（复用 TS `GC_ORPHAN_MSG_BLOB_SQL` 口径）。
 - **VACUUM**：DELETE 不收缩文件；须 VACUUM（或依赖 `auto_vacuum=INCREMENTAL` 的增量回收）使 history.db 实际变小。调度需排他锁，见 R1。
+- **response_sessions 处置**：该表（`response_id→session_id` 映射，无 FK，不随删除级联）在删源后会残留孤儿映射。D2 已放弃在线读回，孤儿映射失效无害；但与 msg_blob 孤儿同类，须显式处置——删除已归档 session 对应的 `response_sessions` 行（或明确记录「不清理，理由：无害且极小」）。纳入 dry-run 报告。
 - **dry-run**：默认。准确预告将删除的 entry/session 范围 + 预计回收空间（**含** msg_blob 孤儿行，否则系统性偏小）。
 - 删除三闸门：dry-run 预告 → 强制校验通过 → 显式确认标志。
+
+### FR7 遗留数据吸收（G7/D4）
+- 归档器须能读取并统一重归档现有三层遗留数据：
+  - TIER-1 `archive.db`：同 HOT schema，直接读 `entry_stages` 等。
+  - TIER-2 `archive-t2-*.db`：TS seal 列式格式（`sealed_column`/`sealed_meta`，v1/v2 双格式），需**读适配层**反序列化回完整 entry，再走新压缩核。
+- **分裂 session 合并**：实测约 24% session 同时分布在 HOT 与 TIER-1（在线追加 + 冷迁移并存所致）。归档器须按 session_id 跨三层收集全部 entry，合并为完整 session 后再归档，恢复 G5 的 session 完整性。
+- 吸收后原遗留文件（archive.db 中已重归档的行、archive-t2-*.db）在校验通过后可删除/回收，纳入删除闸门与 ledger。
 
 ### FR6 替换 TS 分层（G6）
 - 归档运行要求 TS 侧分层已禁用（`historyArchiveEnabled=false` 或等价），避免 rust 删行与 TS reaper migrate/seal 并发竞态。
@@ -99,7 +111,8 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
   - `sse column`：offsetMs / type(字典) / raw，per-entry 关联。
   - `format_version`。
 - **审计 ledger（全局）**：session → { 冷单元路径, 字节, 校验结果, 状态机状态, 删源时间 }。用于幂等、审计、定位。
-- 关系：manifest → object ref（有序）→ 惰性解压得原文；ledger → 冷单元。
+- **遗留读适配层（FR7）**：把 TIER-2 seal 列式格式（`sealed_column`/`sealed_meta`，v1/v2）反序列化回完整 entry 的只读适配器；TIER-1 `archive.db` 复用 HOT 读法。是归档输入源的第四类来源。
+- 关系：manifest → object ref（有序）→ 惰性解压得原文；ledger → 冷单元；遗留适配层 → entry → 与 HOT entry 统一进去重管线。
 
 > 具体容器（单文件 vs 目录、SQLite vs 自建 + 索引库）由 plan 定。
 
@@ -107,12 +120,20 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 
 | 决策 | 选择 | 依据 |
 |---|---|---|
-| 压缩核 | **显式 message 级内容寻址去重** | 头对头实测胜 v2 列式+LDM 2–4×，优势随 session 增大（1445 条 4.07×）。根因：16MB LDM 窗口天花板，超大会话跨请求重复相距超窗口，LDM 折不到；去重与距离无关。修正 ADR 否决 dedup（其 150 条样本未触天花板）。见 `exp/report/head2head-findings.md` |
+| 压缩核 | **显式 message 级内容寻址去重** | 见下「压缩核论证」 |
 | 去重粒度 | message-level | PoC 已达 99.8%，block 级边际收益极小 |
 | 去重范围 | session 内 | 保 session 独立可移走（G5） |
-| 归档源 | entry_stages(+head)，忽略 msg_blob | 源码证 entry_stages 是 message 权威超集，msg_blob 有损派生 |
+| 归档源 | entry_stages(+head) + 三层遗留数据，忽略 msg_blob | 源码证 entry_stages 是 message 权威超集，msg_blob 有损派生；遗留数据须吸收（D4） |
 | SSE | 列式二进制 | 保诊断时序 + 可诊断查询 |
 | 无损级别 | 语义无损（类型等价，无文本归一） | 库内 JSON 二手重序列化；文本归一会损诊断保真 |
+
+**压缩核论证（为何是内容寻址去重，而非 session-group 列式+LDM）**：
+
+1. **本质：会话是分叉 DAG，不是线性链**（`exp/report/fork-structure-findings.md`）。实测三个 session `forks = reqs − 1`——几乎每个请求的消息序列都与相邻请求分叉（尾部改写 / forked context / rewind）。message 是 DAG 节点；内容寻址给每节点身份，去重 = 重建 DAG、共享节点只存一份，**不管分叉、顺序、距离**。内容寻址比理想化的「相邻前缀 diff」少存 **3–27×**（750 session 27×）——因为分叉后前缀 diff 误判整段尾部已变而重存。
+
+2. **LDM（字节局部性）结构上折不掉两类重复**（`exp/report/head2head-findings.md`）：(a) 超大会话未压内容达 GB 级，跨请求重复相距超窗口；(b) TS v2 把同一份 messages 投影进两个独立 zstd 流（实测各占 20.7%、字节相等），独立流之间无论窗口多大都不折叠。内容寻址跨流/跨分叉坍缩。
+
+3. **实测幅度（诚实标注）**：对现状 v2（16MB 窗口）去重胜 2–4×；对窗口拉满 v2（128MB）仍胜 **1.67–2.05×**。「改一行窗口」能拿过半压缩收益，但抹不平结构性差距。选去重的完整理由 = ~2× 压缩 **+** 拓扑无关正确性 **+** 非压缩收益（离线 / 内存可控 / 与在线解耦 / 语义无损强校验）。我的 v2 仿真已偏袒 v2（递归抽取比 TS 细），故 2× 是保守下界。
 
 ## 8. 验收标准
 
@@ -120,8 +141,9 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 - AC2 对 exp/ 采样 top-3 session（含 1445 条超大会话），整体压缩比 **≥ 20×**（对照 PoC 45.6× 留安全边际），且优于 v2 列式+LDM。
 - AC3 dry-run 准确预告删除范围 + 回收空间（**含** msg_blob 孤儿）；实删在事务内完成，校验未过不删，VACUUM 后 history.db 文件实际变小。
 - AC4 删源四闸门齐备（dry-run / 强制校验 / 显式确认 / 冷单元已落持久存储）；ledger 状态机可从中断点重入。
-- AC5 单 session（≤ ~2GB，取 exp 最大档）归档 **≤ 5 分钟**，内存峰值有界（不 OOM）。
+- AC5 单 session（≤ ~2GB，取 exp 最大档）归档 **≤ 5 分钟**，内存峰值有界 **≤ 4GB RSS**（目标部署机可用内存有限、历史多次 OOM；此上限待与用户确认部署环境后可微调）。
 - AC6 冷单元完整性校验命令能检出人为损坏；格式版本读取兼容。
+- AC7 遗留数据吸收（FR7）：能读取 TIER-1 `archive.db` 与 TIER-2 `archive-t2-*.db` 并无损重归档；跨 HOT/TIER-1 分裂的 session 合并为完整 session（还原后 entry 集合 = 三层并集，无重无漏）；吸收后遗留文件在校验通过后回收。
 
 ## 9. 可选 / 未决（不阻塞主线）
 
@@ -137,4 +159,4 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 - **R2 大库内存**：单 session 去重表/object 池/列式缓冲须流式增量，严控峰值（已多次 OOM 教训）。见 NFR2。
 - **R3 schema 漂移**：`entries_v2` 多次加列；归档器对未知列鲁棒（透传进 skeleton），勿丢字段。
 - **R4 误删（唯一副本）**：删除不可逆，四闸门（含冷单元已落持久存储）+ ledger 状态机把关。
-- **R5 替换切换期**：TS 分层下线与 rust 接管之间的过渡，已产出的 `archive.db`/`archive-t2-*.db` 旧格式数据如何处置（迁移/保留/重归档）——切换方案待 plan 覆盖。
+- **R5 遗留数据切换**：TS 分层已产出 `archive.db`（~8.7GB, TIER-1）+ `archive-t2-*.db`（TIER-2 seal），且约 24% session 已被分裂在 HOT/TIER-1 两处、部分 session 仅存于 TIER-2 seal。**已决策吸收三层（D4/FR7）**：归档器读适配 + 分裂合并 + 统一重归档。风险转为「TIER-2 seal 读适配层须正确反序列化 v1/v2 格式」——须以真实 seal 文件做 golden 测试；切换期要求 TS 分层先停（FR6）以冻结遗留集合。
