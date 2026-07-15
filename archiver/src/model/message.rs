@@ -41,6 +41,14 @@ pub enum UnitKind {
     /// 骨架）本身也作为一个去重单元（不同 entry 的 skeleton 结构常常
     /// 高度相似，例如同一 endpoint 的固定字段集合）。
     Skeleton,
+    /// `Entry.scalars`（`entries_v2` 除 id/session_id 外的全部标量列，含
+    /// input_tokens/output_tokens/cache_read/cache_creation/
+    /// reasoning_tokens/usage_normalized/stop_reason/status/duration_ms/
+    /// client_stream_open_ms/prev_req_id 等诊断标量 + DAG 父指针）整体
+    /// 作为一个去重单元（Phase 2 复核 blocker 修复：v2 初版遗漏了这些
+    /// 标量的持久化，删源后会造成永久空洞，违反 G3/FR1/NFR1——见
+    /// `coldunit::writer`/`coldunit::reader` 的 `scalars_obj_id` 字段）。
+    Scalars,
 }
 
 impl UnitKind {
@@ -56,6 +64,7 @@ impl UnitKind {
             UnitKind::SseRaw => "sse_raw",
             UnitKind::Aux => "aux",
             UnitKind::Skeleton => "skeleton",
+            UnitKind::Scalars => "scalars",
         }
     }
 
@@ -68,6 +77,7 @@ impl UnitKind {
             "sse_raw" => UnitKind::SseRaw,
             "aux" => UnitKind::Aux,
             "skeleton" => UnitKind::Skeleton,
+            "scalars" => UnitKind::Scalars,
             _ => return None,
         })
     }
@@ -366,6 +376,7 @@ mod tests {
             UnitKind::SseRaw,
             UnitKind::Aux,
             UnitKind::Skeleton,
+            UnitKind::Scalars,
         ] {
             let s = kind.as_str();
             assert_eq!(UnitKind::from_str(s), Some(kind));

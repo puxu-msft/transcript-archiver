@@ -43,9 +43,15 @@ pub struct ManifestAuxEntry {
 
 /// 一个 entry 的完整 manifest（除标量外的全部结构性内容），整体编码为
 /// 一份 msgpack 帧，累积进 `manifest_block` 的缓冲区。
+///
+/// `scalars_obj_id`：指向 `Entry.scalars`（`entries_v2` 除 id/session_id
+/// 外的全部标量列，整体 canonical 化后作为一个 `kind=scalars` 去重单元）
+/// 的 obj_id（Phase 2 复核 blocker 修复：v2 初版遗漏了这些标量的持久化，
+/// 删源后会造成永久空洞，违反 G3/FR1/NFR1）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryManifest {
     pub entry_id: String,
+    pub scalars_obj_id: i64,
     pub stages: Vec<ManifestStageEntry>,
     pub aux: Vec<ManifestAuxEntry>,
 }
@@ -63,13 +69,23 @@ pub struct SseEventEntry {
     pub extra_json: Option<String>,
 }
 
-/// 一个 entry（单个 attempt_index，因为当前实现假设每 (entry, attempt)
-/// 至多一处 sseEvents，见 `writer.rs` 的 `MultipleSseOccurrencesUnsupported`）
-/// 的全部 sse 事件，整体编码为一份 msgpack 帧。
+/// 一个 entry 内某个 stage 的一处 sseEvents 出现的全部事件，整体编码为
+/// 一份 msgpack 帧。
+///
+/// **Phase 2 复核 major 2 修复**：`pointer` 持久化 sseEvents 在该 stage
+/// payload 树上的 JSON Pointer（如 `/sseEvents`、`/attempts/0/sseEvents`），
+/// 与 message/tool 的 `array_key` 对称——v2 初版丢弃了这个信息、reader
+/// 硬编码根路径 `/sseEvents`，导致嵌套 sseEvents 读回时静默丢失（落到
+/// `unwrap_or_default` 的空数组分支）。`stage` 同样持久化，因为
+/// `__head__` 与 leg-independent stage 都用 `attempt_index = -1`，若不
+/// 带 stage 区分，`sse_locator` 的复合键会在两者都带 SSE 时发生主键冲突
+/// （Phase 2 复核 minor 1 修复）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntrySseEvents {
     pub entry_id: String,
+    pub stage: String,
     pub attempt_index: i64,
+    pub pointer: String,
     pub events: Vec<SseEventEntry>,
 }
 
@@ -81,6 +97,7 @@ mod tests {
     fn entry_manifest_msgpack_roundtrip() {
         let manifest = EntryManifest {
             entry_id: "e1".to_string(),
+            scalars_obj_id: 3,
             stages: vec![ManifestStageEntry {
                 stage: "client_request".to_string(),
                 attempt_index: -1,
@@ -106,7 +123,9 @@ mod tests {
     fn entry_sse_events_msgpack_roundtrip() {
         let sse = EntrySseEvents {
             entry_id: "e1".to_string(),
+            stage: "client_response".to_string(),
             attempt_index: 0,
+            pointer: "/attempts/0/sseEvents".to_string(),
             events: vec![SseEventEntry {
                 seq: 0,
                 offset_ms: Some(3),

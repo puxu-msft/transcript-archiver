@@ -42,11 +42,27 @@ impl InsertOutcome {
 /// 供 [`ObjectPool`] 读取「已落盘（flushed）」对象原始字节的回调接口，由
 /// 持有 sqlite 连接的调用方（`coldunit::writer`）实现，解耦去重语义与
 /// 存储格式。
+///
+/// 返回 `Result`（而非直接 `Vec<u8>`）——**Phase 2 复核 minor 3 修复**：
+/// 早期实现在具体实现（`coldunit::writer::FlushedBlockCache`）内部用
+/// `.expect()` 处理「block 应该存在但查不到」/「解压失败」两种情形，
+/// 一旦冷单元文件损坏（对应 object_block 缺失或损坏），会直接 panic
+/// 而不是返回可读错误——never-swallow-errors 要求这类可预见的 I/O/
+/// 数据完整性失败必须以 `Result` 传播，交给调用方决定如何处理（Phase 3
+/// 的强制校验闸门需要能捕获这类错误、判定校验失败而不是让整个进程崩溃）。
 pub trait FlushedReader {
     /// 解压 `locator` 指向的 `object_block`，返回该 block 内
     /// `[offset, offset+length)` 范围的字节切片（供比对，非取所有权）。
-    fn read_flushed_bytes(&mut self, locator: BlockLocator) -> Vec<u8>;
+    fn read_flushed_bytes(&mut self, locator: BlockLocator) -> Result<Vec<u8>, FlushedReadError>;
 }
+
+/// [`FlushedReader::read_flushed_bytes`] 的错误：读取/解压已落盘 block
+/// 失败（对应实现可能是「block 行不存在」「zstd 解压失败」等），统一
+/// 用一个携带可读描述的错误类型，不在本模块引入对 `coldunit` 存储层
+/// 错误类型的循环依赖。
+#[derive(Debug, thiserror::Error)]
+#[error("读取已落盘对象字节失败: {0}")]
+pub struct FlushedReadError(pub String);
 
 /// 一个永不命中「已落盘」分支的哑实现——供 Phase 2 的纯内存单元测试使用
 /// （测试场景里对象数量小，不会触发真正 flush）。若测试意外触发了这个
@@ -54,7 +70,7 @@ pub trait FlushedReader {
 pub struct NoFlushedObjects;
 
 impl FlushedReader for NoFlushedObjects {
-    fn read_flushed_bytes(&mut self, _locator: BlockLocator) -> Vec<u8> {
+    fn read_flushed_bytes(&mut self, _locator: BlockLocator) -> Result<Vec<u8>, FlushedReadError> {
         panic!(
             "NoFlushedObjects::read_flushed_bytes 被调用——测试场景本应不触发 flush，\
              若确实需要覆盖已落盘对象比对路径，请改用真实的 coldunit::writer 集成测试"
@@ -92,7 +108,7 @@ impl ObjectPool {
         kind: UnitKind,
         clean_value: &Value,
         flushed_reader: &mut dyn FlushedReader,
-    ) -> InsertOutcome {
+    ) -> Result<InsertOutcome, FlushedReadError> {
         let bytes = canonical_msgpack(clean_value);
         let hash = content_hash(&bytes);
 
@@ -107,18 +123,18 @@ impl ObjectPool {
                         length,
                     },
                 );
-                InsertOutcome::Inserted { hash, obj_id }
+                Ok(InsertOutcome::Inserted { hash, obj_id })
             }
             Some((obj_id, ObjectLocation::Buffered { kind, offset, length })) => {
                 // 完整字节比对性能路径：命中对象仍在当前未 flush 的累积
                 // 缓冲区内，直接切片读取，不涉及任何解压（plan.md §5
                 // minor 修复的核心）。
                 let existing_bytes = self.buffers.buffer_mut(kind).slice(offset, length).to_vec();
-                self.resolve_match(hash, obj_id, &existing_bytes, &bytes)
+                Ok(self.resolve_match(hash, obj_id, &existing_bytes, &bytes))
             }
             Some((obj_id, ObjectLocation::Flushed(locator))) => {
-                let existing_bytes = flushed_reader.read_flushed_bytes(locator);
-                self.resolve_match(hash, obj_id, &existing_bytes, &bytes)
+                let existing_bytes = flushed_reader.read_flushed_bytes(locator)?;
+                Ok(self.resolve_match(hash, obj_id, &existing_bytes, &bytes))
             }
         }
     }
@@ -166,7 +182,7 @@ mod tests {
     fn insert_new_value_yields_inserted_with_stable_hash() {
         let mut pool = ObjectPool::new(1024);
         let mut no_flush = NoFlushedObjects;
-        let outcome = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "hi"}), &mut no_flush);
+        let outcome = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "hi"}), &mut no_flush).unwrap();
         assert!(matches!(outcome, InsertOutcome::Inserted { .. }));
         assert_eq!(pool.unique_count(), 1);
         assert_eq!(outcome.obj_id(), Some(1));
@@ -178,8 +194,8 @@ mod tests {
         let mut no_flush = NoFlushedObjects;
         let value = json!({"role": "user", "content": "duplicate me"});
 
-        let first = pool.insert(UnitKind::Message, &value, &mut no_flush);
-        let second = pool.insert(UnitKind::Message, &value, &mut no_flush);
+        let first = pool.insert(UnitKind::Message, &value, &mut no_flush).unwrap();
+        let second = pool.insert(UnitKind::Message, &value, &mut no_flush).unwrap();
 
         assert!(matches!(first, InsertOutcome::Inserted { .. }));
         assert!(matches!(second, InsertOutcome::Deduplicated { .. }));
@@ -191,8 +207,8 @@ mod tests {
     fn insert_different_values_are_both_kept() {
         let mut pool = ObjectPool::new(1024 * 1024);
         let mut no_flush = NoFlushedObjects;
-        let o1 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "a"}), &mut no_flush);
-        let o2 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "b"}), &mut no_flush);
+        let o1 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "a"}), &mut no_flush).unwrap();
+        let o2 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "b"}), &mut no_flush).unwrap();
         assert_eq!(pool.unique_count(), 2);
         assert_ne!(o1.obj_id(), o2.obj_id());
     }
@@ -201,8 +217,8 @@ mod tests {
     fn insert_across_different_kinds_are_independent() {
         let mut pool = ObjectPool::new(1024 * 1024);
         let mut no_flush = NoFlushedObjects;
-        pool.insert(UnitKind::Message, &json!({"a": 1}), &mut no_flush);
-        pool.insert(UnitKind::Tool, &json!({"a": 1}), &mut no_flush);
+        pool.insert(UnitKind::Message, &json!({"a": 1}), &mut no_flush).unwrap();
+        pool.insert(UnitKind::Tool, &json!({"a": 1}), &mut no_flush).unwrap();
         // 同样的 JSON 内容，但 kind 不同——canonical_msgpack 编码相同,
         // hash 也相同(hash 不含 kind 信息), 所以第二次插入应视为去重命中
         // (dedup_table 是全局按 hash 去重, 不分 kind 维度)。这是有意为之
@@ -222,7 +238,7 @@ mod tests {
         for i in 0..100_000u32 {
             let dedup_key = i % 50_000; // 一半重复
             let value = json!({"idx": dedup_key, "payload": format!("content-{dedup_key}")});
-            pool.insert(UnitKind::Message, &value, &mut no_flush);
+            pool.insert(UnitKind::Message, &value, &mut no_flush).unwrap();
         }
         let elapsed = start.elapsed();
         assert_eq!(pool.unique_count(), 50_000);

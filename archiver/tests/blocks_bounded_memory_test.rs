@@ -141,6 +141,67 @@ fn writing_a_large_synthetic_session_keeps_peak_memory_bounded() {
     }
 }
 
+/// **Phase 2 复核 major 1 修复的回归护栏**：`read_cold_unit_entries` 的
+/// 流式读取路径必须产出与 `read_cold_unit`（一次性物化）完全一致的结果
+/// 集合，且过程中内存峰值增量应保持有界（不随 session 内 entry 数暴涨）。
+/// 这是 Phase 3 强制校验闸门将要依赖的 API，必须先在这里验证其正确性 +
+/// 内存特性，而不是等到 Phase 3 集成时才发现问题。
+#[test]
+fn read_cold_unit_entries_streams_and_matches_read_cold_unit_results() {
+    use archiver::coldunit::reader::{read_cold_unit, read_cold_unit_entries};
+
+    let entries = build_synthetic_session(100, 50);
+    let entry_count = entries.len();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streaming_read.db");
+    write_cold_unit(&path, "synthetic_session", entries.into_iter(), SourceTier::Hot)
+        .expect("write_cold_unit should succeed");
+
+    // 一次性物化版本作为地面真值。
+    let whole = read_cold_unit(&path).expect("read_cold_unit should succeed");
+    assert_eq!(whole.entries.len(), entry_count);
+
+    // 流式版本：逐个 next() 取出，任意时刻只持有一个 AssembledEntry。
+    let baseline_hwm = read_vm_hwm_kb();
+    let reader = read_cold_unit_entries(&path).expect("read_cold_unit_entries should succeed");
+    assert_eq!(reader.session_id(), "synthetic_session");
+
+    let mut streamed_count = 0usize;
+    for (idx, entry_result) in reader.enumerate() {
+        let streamed_entry = entry_result.unwrap_or_else(|e| panic!("流式读取第 {idx} 个 entry 失败: {e}"));
+        let whole_entry = whole
+            .entries
+            .iter()
+            .find(|e| e.entry_id == streamed_entry.entry_id)
+            .unwrap_or_else(|| panic!("一次性物化结果里找不到 entry {}", streamed_entry.entry_id));
+        assert_eq!(
+            &streamed_entry, whole_entry,
+            "流式读取结果必须与一次性物化结果完全一致（entry_id={}）",
+            streamed_entry.entry_id
+        );
+        streamed_count += 1;
+        // 每个 entry 处理完立即被 drop（本次循环结束时 streamed_entry
+        // 生命周期结束），验证「逐个处理完即丢弃」的流式契约。
+    }
+    assert_eq!(streamed_count, entry_count);
+
+    let after_hwm = read_vm_hwm_kb();
+    if let (Some(baseline), Some(after)) = (baseline_hwm, after_hwm) {
+        let delta_kb = after.saturating_sub(baseline);
+        println!("streaming read VmHWM baseline={baseline}KB after={after}KB delta={delta_kb}KB");
+        // 回归护栏：流式读取 100-entry 合成 session（读侧 block 缓存容量
+        // 有界，见 `BoundedBlockCache`）内存增量应保持在合理范围内，不应
+        // 随 entry 数线性暴涨到「全部反序列化结果同时驻留」的量级。
+        assert!(
+            delta_kb < 200 * 1024,
+            "流式读取 VmHWM 增量 {delta_kb}KB 超出合理上限，BlockCaches 容量上限可能未生效"
+        );
+    } else {
+        println!("警告：/proc/self/status 不可用，跳过内存峰值断言，仅做功能性验证");
+    }
+}
+
 #[test]
 fn edge_case_boundary_values_survive_full_coldunit_pipeline() {
     // 承接 Phase 1 的 edge_cases.json：把边界 case 塞进一个假 session

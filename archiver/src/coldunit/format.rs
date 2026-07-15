@@ -18,7 +18,7 @@
 //! manifest_block(block_id INTEGER PRIMARY KEY, zstd_blob BLOB)
 //! manifest_locator(entry_id TEXT PRIMARY KEY, block_id INTEGER, offset INTEGER, length INTEGER)
 //! sse_block(block_id INTEGER PRIMARY KEY, zstd_blob BLOB)
-//! sse_locator(entry_id TEXT, attempt_index INTEGER, block_id INTEGER, offset INTEGER, length INTEGER, PRIMARY KEY(entry_id, attempt_index))
+//! sse_locator(entry_id TEXT, stage TEXT, attempt_index INTEGER, block_id INTEGER, offset INTEGER, length INTEGER, PRIMARY KEY(entry_id, stage, attempt_index))
 //! sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 //! ```
 //!
@@ -68,6 +68,9 @@ pub enum FormatError {
 
     #[error("不支持的冷单元格式版本: {version}（本读取器只兼容 <= {max_supported}）")]
     UnsupportedVersion { version: i64, max_supported: i64 },
+
+    #[error("cold_meta.format_version 的值不是合法整数（冷单元可能已损坏）: {raw:?}")]
+    InvalidVersionValue { raw: String },
 }
 
 /// 在一个新建的空 sqlite 连接上建立冷单元的全部表结构（v2）。
@@ -105,11 +108,12 @@ pub fn create_schema(conn: &Connection) -> Result<(), FormatError> {
          CREATE TABLE sse_block (block_id INTEGER PRIMARY KEY, zstd_blob BLOB NOT NULL);
          CREATE TABLE sse_locator (
              entry_id TEXT NOT NULL,
+             stage TEXT NOT NULL,
              attempt_index INTEGER NOT NULL,
              block_id INTEGER NOT NULL,
              offset INTEGER NOT NULL,
              length INTEGER NOT NULL,
-             PRIMARY KEY (entry_id, attempt_index),
+             PRIMARY KEY (entry_id, stage, attempt_index),
              FOREIGN KEY (block_id) REFERENCES sse_block(block_id)
          );
          CREATE TABLE sse_type_dict (type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE);",
@@ -122,13 +126,20 @@ pub fn create_schema(conn: &Connection) -> Result<(), FormatError> {
 }
 
 /// 读取一个冷单元文件的 `format_version`，并校验是否在本读取器支持范围内。
+///
+/// **never-swallow-errors 修复**：版本值解析失败（`cold_meta.format_version`
+/// 不是合法整数，通常意味着文件损坏）此前用 `unwrap_or(0)` 静默降级为
+/// v0，会让下游代码把一个损坏文件误当作「极旧但兼容」的版本处理，掩盖
+/// 真实的损坏状态。现在显式返回 [`FormatError::InvalidVersionValue`]。
 pub fn read_format_version(conn: &Connection) -> Result<i64, FormatError> {
     let version: String = conn.query_row(
         "SELECT v FROM cold_meta WHERE k = 'format_version'",
         [],
         |row| row.get(0),
     )?;
-    let version: i64 = version.parse().unwrap_or(0);
+    let version: i64 = version
+        .parse()
+        .map_err(|_| FormatError::InvalidVersionValue { raw: version })?;
     if version > FORMAT_VERSION {
         return Err(FormatError::UnsupportedVersion {
             version,
@@ -161,5 +172,20 @@ mod tests {
         .unwrap();
         let result = read_format_version(&conn);
         assert!(matches!(result, Err(FormatError::UnsupportedVersion { .. })));
+    }
+
+    #[test]
+    fn read_format_version_rejects_non_integer_value_instead_of_defaulting_to_zero() {
+        // never-swallow-errors 回归护栏：损坏的 format_version 值必须显式
+        // 报错，不能被 unwrap_or(0) 静默当作 v0 处理。
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        conn.execute(
+            "UPDATE cold_meta SET v = 'not-a-number' WHERE k = 'format_version'",
+            [],
+        )
+        .unwrap();
+        let result = read_format_version(&conn);
+        assert!(matches!(result, Err(FormatError::InvalidVersionValue { .. })));
     }
 }

@@ -148,15 +148,27 @@ archiver/
 
 ## 5. Phase 2 — 去重核 + 冷单元格式（核心）
 
-**状态：已完成（v2 架构，2026-07-15）**。cargo test 92 个非基准测试全绿。真实 top-3 session 基准（`1a1428a4`/`e6ffc6de`/`aca9db5c`，只读访问 `~/.local/share/copilot-api/history.db`）：
+**状态：已完成（v2 架构 + 复核修复，2026-07-15）**。cargo test 97 个非基准测试全绿。真实 top-3 session 基准（`1a1428a4`/`e6ffc6de`/`aca9db5c`，只读访问 `~/.local/share/copilot-api/history.db`）：
 
 | session | entries | 耗时 | 冷单元字节 | 压缩比(vs 现状磁盘 zstd blob) | 压缩比(vs 解压后逻辑字节) | VmHWM 增量 |
 |---|---|---|---|---|---|---|
-| 1a1428a4 | 1445 | 33.5s | 38.06MB | 18.14× | 118.97× | ~278MB |
-| e6ffc6de | 750 | 47.1s | 20.50MB | 39.82× | 232.94× | ~0MB（复用同进程） |
-| aca9db5c | 615 | 43.2s | 23.41MB | 30.67× | 186.10× | ~0MB |
+| 1a1428a4 | 1445 | 43.2s | 38.50MB | 17.94× | 117.63× | ~278MB |
+| e6ffc6de | 750 | 48.9s | 20.84MB | 39.16× | 229.09× | ~0MB（复用同进程） |
+| aca9db5c | 615 | 45.3s | 23.51MB | 30.54× | 185.32× | ~0MB |
 
-**整体（aggregate）压缩比 = 27.14×**（三 session 冷单元总字节 / 三 session 现状磁盘 zstd blob 总字节），达标 AC2 的 ≥20×（spec 已注明「对照 PoC 45.6× 留安全边际」，v2 冷单元的分块+lazy 访问设计相对 PoC 的「全池一次性 zstd」牺牲了部分压缩比换取 AC6 完整性校验/未来 O5 离线工具需要的按需解压能力，这个权衡在 §5.1 已记录）。AC5：单 session 耗时最长 47.1s，远低于 5 分钟上限；内存峰值增量最高 ~278MB，远低于 4GB 上限。碰撞数全部为 0（NFR1）。易失标记归一 A/B 定量对照：`1a1428a4` message kind 剥离前唯一对象数 4927 → 剥离后 3546，收益 **28.0%**，与 `fork-structure-findings.md` 剥离前后 cas 4765→3385（理论收益 ~29.0%）高度吻合，验证归一机制正确落地。
+**整体（aggregate）压缩比 = 26.85×**（三 session 冷单元总字节 / 三 session 现状磁盘 zstd blob 总字节），达标 AC2 的 ≥20×（spec 已注明「对照 PoC 45.6× 留安全边际」）。AC5：单 session 耗时最长 48.9s，远低于 5 分钟上限；内存峰值增量最高 ~278MB，远低于 4GB 上限。碰撞数全部为 0（NFR1）。易失标记归一 A/B 定量对照：`1a1428a4` message kind 剥离前唯一对象数 4927 → 剥离后 3546，收益 **28.0%**，与 `fork-structure-findings.md` 剥离前后 cas 4765→3385（理论收益 ~29.0%）高度吻合。
+
+> **Phase 2 复核（2026-07-15，第二轮）：1 blocker + 2 major + 3 minor，已全部修复**：
+> 1. **BLOCKER — `entries_v2` 标量列永久丢失**（违反 G3/FR1/NFR1）：v2 初版只把 `started_at`/`ended_at`/`model`/`status` 4 个标量镜像进 `manifest_entry` 索引列（供审计），`Entry.scalars` 的其余 ~31 列（input_tokens/output_tokens/cache_read/cache_creation/reasoning_tokens/usage_normalized/stop_reason/duration_ms/client_stream_open_ms/prev_req_id 等诊断标量 + DAG 父指针）从未持久化到任何可重建位置，`AssembledEntry` 也没有对应字段接住——删源后这些标量会永久丢失，且旧版 roundtrip 测试恰好没有比较 `scalars` 字段，构成"假绿"。**修复**：新增 `UnitKind::Scalars`，把 `Entry.scalars` 整体（canonical化后）作为一个去重单元持久化，`EntryManifest.scalars_obj_id` 记录其 obj_id；`AssembledEntry` 新增 `scalars: Map<String, Value>` 字段，reader 读回时回填；roundtrip 测试升级为全字段独立地面真值对比（见下）。
+> 2. **MAJOR 1 — `read_cold_unit` 无界物化整 session**（NFR2 读侧 OOM 根因）：v2 初版 `read_cold_unit` 一次性把整个 session 的全部 `AssembledEntry` 建进 `Vec`，且 `BlockCaches` 三个 `HashMap` 无容量上限，对真实大 session（1445-entry 去重前逻辑内容约 4.5GB）会让 Phase 3 的强制校验闸门 OOM。**修复**：新增 `read_cold_unit_entries(path) -> ColdUnitEntryReader`（实现 `Iterator<Item = Result<AssembledEntry, ReadError>>`）流式 API，逐 entry 读取、处理完立即丢弃；`BlockCaches` 改为容量有界（`BoundedBlockCache`，FIFO 淘汰，容量 8，与写侧 `FlushedBlockCache` 同一设计）。`read_cold_unit`（一次性物化版本）保留，内部委托给流式 API 实现，供小 session/测试场景使用。
+> 3. **MAJOR 2 — SSE 出现位置 pointer 写侧丢弃、读侧硬编码 `"/sseEvents"`**：`extract_units` 正确抽取了 `SseOccurrence.pointer`（如 `/attempts/0/sseEvents`），但 v2 初版 writer 从未持久化它，reader 硬编码根路径 `"/sseEvents"`——嵌套 sseEvents 读回时因为 `rebuild_from_skeleton` 按错误路径查找而查无结果，静默落到空数组分支，等于悄悄丢弃事件（现网 fixture 的 SSE 都在根路径，掩盖了这个问题）。**修复**：`EntrySseEvents` 新增 `pointer` 字段持久化，reader 按存储的 pointer 重建；补了一个人工构造的嵌套 sseEvents（`/attempts/0/sseEvents`）回归测试。
+> 4. **minor 1 — `sse_locator` 主键冲突风险**：原主键 `(entry_id, attempt_index)` 忽略了 `stage`，`__head__` 伪 stage 与 leg-independent 真实 stage（如 `client_response`）都用 `attempt_index=-1`，若两者都带 SSE 会撞主键导致整个 session 写入失败。**修复**：主键加 `stage`，变为 `(entry_id, stage, attempt_index)`。
+> 5. **minor 2 — `decompress_block` 超限静默截断**：`.take(MAX).read_to_end()` 在解压内容超过上限时不报错，只是悄悄返回被截断的残缺数据。**修复**：多读 1 字节，若确实超限则显式返回 `BlockCodecError::DecompressedTooLarge`。
+> 6. **minor 3 — 版本解析/已落盘对象读取静默降级**：`format.rs` 的 `version.parse().unwrap_or(0)` 把解析失败的损坏版本值当作 v0 处理；`writer.rs` 的 `FlushedBlockCache`/`ObjectPool::insert` 路径用 `.expect()` 处理「block 查不到」「解压失败」，会直接 panic。**修复**：`read_format_version` 显式返回 `FormatError::InvalidVersionValue`；`FlushedReader::read_flushed_bytes` 签名改为返回 `Result`，`WriteError` 新增 `FlushedRead` 变体透传。
+>
+> **系统性修复（防假绿根本对策）**：`tests/coldunit_roundtrip_test.rs` 升级为「独立地面真值对比」——不再只比较 `head_payload`/`stages`/`aux` 三个字段（v1/v2 初版测试的盲区恰好和 blocker 的盲区重叠，构成假绿），而是把源 `Entry` 的**全部字段**（scalars + head_payload + stages + aux）与冷单元读回的 `AssembledEntry` 的**全部字段**各自独立序列化成 canonical `Value` 做整体比较，任何字段的搬运缺陷都会体现为顶层比较失败。
+>
+> 复核后重新验证：AC2 聚合压缩比从 27.14× 微降到 **26.85×**（新增 scalars 数据的体积影响 <1%，仍远超 ≥20× 门槛）；AC5 最长单 session 耗时从 47.1s 变为 48.9s（仍远低于 300s 预算）；内存峰值不变；cargo test 从 92 个非基准测试增至 **97 个**（新增 scalars 持久化验证、流式读取 API 验证、嵌套 SSE pointer 验证、版本/解压错误处理验证等测试）。
 
 详见本节下方「关键修正」记录的 v1→v2 演进过程与根因；下面的目标/设计描述已按 v2 更新。
 
@@ -233,13 +245,15 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 - 易失标记剥离集合不全（还有别的逐轮漂移字段未被发现）→ 缓解：Phase 2 收尾对真实大 session 跑一次「剥离前后唯一对象数变化」的量化检查，对照 `fork-structure-findings.md` 的 ~30% 数字，若差距过大（比如剥离后收益远低于 30%），说明可能还有别的漂移字段没抓到，需要回头排查（非阻塞，先记录，可在 Phase 2 收尾时决定是否需要额外一轮源码核实）。
 - 分块阈值（8MB）是本计划的经验默认值，不是实测最优值——收尾时应在 Phase 2 出口用真实 top-3 session 跑一次「阈值敏感性」粗测（试 4MB/8MB/16MB 三档看压缩比差异），把结论和最终选定阈值记入代码注释，避免这个数字变成没有依据的魔法数。
 
-**Phase 2 出口条件（供 Phase 3/4 并行开工的冻结接口）**：
-- `coldunit::writer::write_cold_unit(session: &AssembledSession) -> ColdUnitHandle` 与 `coldunit::reader::read_cold_unit(path) -> AssembledSession` 的函数签名冻结。
+**Phase 2 出口条件（供 Phase 3/4 并行开工的冻结接口，复核修复后最终形态）**：
+- `coldunit::writer::write_cold_unit<I>(path: impl AsRef<Path>, session_id: &str, entries: I, source_tier: SourceTier) -> Result<ColdUnitHandle, WriteError> where I: IntoIterator<Item = Entry>` 签名冻结（流式消费，NFR2 内存有界）。
+- `coldunit::reader::read_cold_unit(path: impl AsRef<Path>) -> Result<AssembledSession, ReadError>` 签名冻结，**但 Phase 3 强制校验闸门应优先使用新增的流式 API**：`coldunit::reader::read_cold_unit_entries(path: impl AsRef<Path>) -> Result<ColdUnitEntryReader, ReadError>`，`ColdUnitEntryReader` 实现 `Iterator<Item = Result<AssembledEntry, ReadError>>`，逐 entry 读取、内存有界（`BlockCaches` 容量上限 8）。`read_cold_unit` 保留供小 session/测试场景使用，内部委托流式 API 实现。
+- `AssembledEntry` 字段集合（Phase 2 复核修复后冻结）：`entry_id: String`、`session_id: Option<String>`、`scalars: Map<String, Value>`（**新增**，回填源 `Entry.scalars` 全部标量）、`head_payload: Value`、`stages: Vec<AssembledStage>`、`aux: Vec<AuxFacet>`。
 - `ledger` 模块需要的字段集合（session_id、冷单元路径、字节数、校验结果、状态机状态、删源时间）作为一个 `LedgerRecord` 结构体在本阶段末尾定义（哪怕 Phase 5 才实现存储），供 Phase 3/4 依赖同一类型不必等 Phase 5。
 
 **验收**（对应 spec）：
-- **AC1**（部分）：抽样 session 归档后语义等价（canonical 比对通过，碰撞数 0），含边界 fixture。
-- **AC2**：对 exp/ 采样 top-3 session（含 1445 条超大会话）整体压缩比 ≥ 20×，且优于 v2 列式+LDM——本阶段收尾必须实际拿真实 top-3 session（`exp/analyze.py --sample 3` 定位到的那几个 session id，与 `head2head-findings.md` 表格一致）跑一次真实集成测试（不是 fixture，是**只读**指向真实 history.db 或其安全拷贝），产出压缩比数字，写入测试输出或一份小结，作为可复现的验收证据。
+- **AC1**（部分）：抽样 session 归档后语义等价（canonical 比对通过，碰撞数 0），含边界 fixture。**复核后**：roundtrip 测试升级为 `Entry`/`AssembledEntry` 全字段独立地面真值对比（不再只比较 head_payload/stages/aux 三个字段），覆盖 scalars/嵌套 SSE/多 -1 stage 场景。
+- **AC2**：对 exp/ 采样 top-3 session（含 1445 条超大会话）整体压缩比 ≥ 20×，且优于 v2 列式+LDM——本阶段收尾必须实际拿真实 top-3 session（`exp/analyze.py --sample 3` 定位到的那几个 session id，与 `head2head-findings.md` 表格一致）跑一次真实集成测试（不是 fixture，是**只读**指向真实 history.db 或其安全拷贝），产出压缩比数字，写入测试输出或一份小结，作为可复现的验收证据。复核修复 blocker（scalars 持久化）后重跑，聚合压缩比 26.85×（原 27.14×，新增数据体积影响 <1%），仍达标。
 
 ## 6. Phase 3 — 强制校验闸门 + 删源四闸门 + GC + VACUUM
 

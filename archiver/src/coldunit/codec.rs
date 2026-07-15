@@ -18,6 +18,10 @@ pub enum BlockCodecError {
     Compress(#[source] std::io::Error),
     #[error("zstd 解压失败: {0}")]
     Decompress(#[source] std::io::Error),
+    #[error(
+        "解压后字节数达到或超过安全上限 {limit} 字节，疑似解压炸弹或损坏 block，已中止（不返回残缺数据）"
+    )]
+    DecompressedTooLarge { limit: u64 },
 }
 
 /// zstd 压缩等级。
@@ -60,13 +64,30 @@ pub fn compress_block(bytes: &[u8]) -> Result<Vec<u8>, BlockCodecError> {
 }
 
 pub fn decompress_block(bytes: &[u8]) -> Result<Vec<u8>, BlockCodecError> {
+    decompress_block_with_limit(bytes, MAX_BLOCK_DECOMPRESSED_BYTES)
+}
+
+/// 供测试注入更小上限，验证「超限显式报错」路径（真实上限 256MB 太大，
+/// 单测里构造超限数据不现实）。生产路径统一走 [`decompress_block`]。
+fn decompress_block_with_limit(bytes: &[u8], limit: u64) -> Result<Vec<u8>, BlockCodecError> {
     let mut decoder = zstd::stream::Decoder::new(bytes).map_err(BlockCodecError::Decompress)?;
     let mut out = Vec::new();
+    // **never-swallow-errors 修复**：此前用 `.take(MAX_BLOCK_DECOMPRESSED_BYTES)`
+    // 静默截断——若真实解压内容超过上限，`read_to_end` 不会报错，只会
+    // 悄悄返回被截断到上限长度的残缺数据，调用方（`rmp_serde::from_slice`
+    // 等）会在残缺字节上继续操作，可能产生错误但看似合理的结果，而不是
+    // 一个明确的「内容超限」信号。修复：多读 1 字节（`limit + 1`），若确实
+    // 读到了这 1 字节（说明真实内容 > 上限），显式返回
+    // `DecompressedTooLarge` 而不是把截断到 limit 字节的数据当作正常结果
+    // 返回。
     decoder
         .by_ref()
-        .take(MAX_BLOCK_DECOMPRESSED_BYTES)
+        .take(limit + 1)
         .read_to_end(&mut out)
         .map_err(BlockCodecError::Decompress)?;
+    if out.len() as u64 > limit {
+        return Err(BlockCodecError::DecompressedTooLarge { limit });
+    }
     Ok(out)
 }
 
@@ -80,5 +101,26 @@ mod tests {
         let compressed = compress_block(&original).unwrap();
         let decompressed = decompress_block(&compressed).unwrap();
         assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn decompress_block_errors_explicitly_when_exceeding_limit_instead_of_truncating() {
+        // never-swallow-errors 回归护栏：解压内容超过上限时必须显式报错，
+        // 不能静默截断返回残缺数据。
+        let original = b"x".repeat(1000);
+        let compressed = compress_block(&original).unwrap();
+        let result = decompress_block_with_limit(&compressed, 100);
+        assert!(
+            matches!(result, Err(BlockCodecError::DecompressedTooLarge { limit: 100 })),
+            "超限应显式报错，实际结果: {result:?}"
+        );
+    }
+
+    #[test]
+    fn decompress_block_succeeds_when_within_limit() {
+        let original = b"x".repeat(50);
+        let compressed = compress_block(&original).unwrap();
+        let result = decompress_block_with_limit(&compressed, 100).unwrap();
+        assert_eq!(result, original);
     }
 }

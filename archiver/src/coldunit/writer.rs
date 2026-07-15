@@ -56,6 +56,9 @@ pub enum WriteError {
 
     #[error("manifest/sse msgpack 编码失败: {0}")]
     ManifestEncode(#[source] rmp_serde::encode::Error),
+
+    #[error("读取已落盘对象字节失败（冷单元内部一致性异常，可能已损坏）: {0}")]
+    FlushedRead(#[from] crate::dedup::object_pool::FlushedReadError),
 }
 
 /// 一个 session 的归档统计（NFR5 可观测字段的一部分，供调用方汇总进
@@ -110,11 +113,11 @@ struct SqliteFlushedReader<'a> {
 }
 
 impl<'a> FlushedReader for SqliteFlushedReader<'a> {
-    fn read_flushed_bytes(&mut self, locator: BlockLocator) -> Vec<u8> {
-        let block_bytes = self.cache.get_or_load(locator.block_id, self.conn);
+    fn read_flushed_bytes(&mut self, locator: BlockLocator) -> Result<Vec<u8>, crate::dedup::object_pool::FlushedReadError> {
+        let block_bytes = self.cache.get_or_load(locator.block_id, self.conn)?;
         let start = locator.offset as usize;
         let end = start + locator.length as usize;
-        block_bytes[start..end].to_vec()
+        Ok(block_bytes[start..end].to_vec())
     }
 }
 
@@ -130,8 +133,8 @@ pub struct FlushedBlockCache {
 }
 
 /// 缓存槽数：覆盖 `UnitKind` 的全部变体（message/tool/system_block/
-/// headers/sse_raw/aux/skeleton，共 7 种），每种 kind 在同一时刻最多
-/// 只有一个「当前正在被命中」的已落盘 block，7 个槽足以让一个 entry
+/// headers/sse_raw/aux/skeleton/scalars，共 8 种），每种 kind 在同一时刻
+/// 最多只有一个「当前正在被命中」的已落盘 block，8 个槽足以让一个 entry
 /// 内部按 kind 轮转时全部命中缓存，不需要为了极端场景过度加大容量
 /// （容量越大，最坏情况内存占用越高，见上）。
 const MAX_CACHED_BLOCKS: usize = 8;
@@ -157,11 +160,20 @@ impl FlushedBlockCache {
     /// 是真正的瓶颈（比最初的「缓存未命中导致重复解压」问题更隐蔽，但
     /// 数量级相当）。改为返回借用，调用方在返回值生命周期内直接切片，
     /// 不产生任何额外分配。
-    fn get_or_load(&mut self, block_id: i64, conn: &Connection) -> &Vec<u8> {
+    ///
+    /// **never-swallow-errors 修复（Phase 2 复核 minor 3）**：此前用
+    /// `.expect()` 处理「block 行查不到」/「解压失败」——这两种情形在
+    /// 冷单元文件损坏时是可预见的，必须以 `Result` 传播给调用方（最终
+    /// 传到 `WriteError::FlushedRead`），而不是让整个进程 panic。
+    fn get_or_load(
+        &mut self,
+        block_id: i64,
+        conn: &Connection,
+    ) -> Result<&Vec<u8>, crate::dedup::object_pool::FlushedReadError> {
         if let Some(pos) = self.slots.iter().position(|(id, _)| *id == block_id) {
             // 命中：不改变其在队列中的位置（FIFO 淘汰，简单起见不做
             // 严格 LRU 的“命中后提到最新”，见结构体文档）。
-            return &self.slots[pos].1;
+            return Ok(&self.slots[pos].1);
         }
 
         let compressed: Vec<u8> = conn
@@ -170,15 +182,22 @@ impl FlushedBlockCache {
                 [block_id],
                 |row| row.get(0),
             )
-            .expect("object_block 行必须存在——writer 内部一致性不变量");
-        let decompressed =
-            decompress_block(&compressed).expect("已落盘 block 解压失败——数据可能已损坏");
+            .map_err(|e| {
+                crate::dedup::object_pool::FlushedReadError(format!(
+                    "object_block 行不存在（block_id={block_id}）：{e}"
+                ))
+            })?;
+        let decompressed = decompress_block(&compressed).map_err(|e| {
+            crate::dedup::object_pool::FlushedReadError(format!(
+                "已落盘 block 解压失败（block_id={block_id}）：{e}"
+            ))
+        })?;
 
         if self.slots.len() >= self.capacity {
             self.slots.pop_front();
         }
         self.slots.push_back((block_id, decompressed));
-        &self.slots.back().unwrap().1
+        Ok(&self.slots.back().unwrap().1)
     }
 }
 
@@ -188,13 +207,17 @@ impl Default for FlushedBlockCache {
     }
 }
 
-/// `manifest_buffer`/`sse_buffer` 内部定位键：`(entry_id, attempt_index)`
-/// 组合，`manifest_locator` 目前只用 `entry_id`（一个 entry 一条
-/// manifest 记录，含其全部 stage），`sse_locator` 用完整组合键（一个
-/// entry 的不同 attempt 理论上可以各有一段 sseEvents，尽管当前
-/// `MultipleSseOccurrencesUnsupported` 限制了每个 stage 至多一处出现，
-/// 不同 stage/attempt 之间仍可能各自贡献一条 sse_locator 记录）。
-type LocatorKey = (String, i64);
+/// `manifest_buffer`/`sse_buffer` 内部定位键。`manifest_locator` 目前只用
+/// `entry_id`（一个 entry 一条 manifest 记录，含其全部 stage）；
+/// `sse_locator` 用 `(entry_id, stage, attempt_index)` 三元组——**Phase 2
+/// 复核 minor 1 修复**：`__head__` 伪 stage 与 leg-independent 真实
+/// stage（如 `client_response`）都用 `attempt_index = -1`，若定位键只有
+/// `(entry_id, attempt_index)` 二元组，两者同时携带 sseEvents 时会在
+/// `sse_locator` 主键上冲突（同一个 entry 的两条记录抢同一个主键，第二次
+/// INSERT 直接失败，整个 session 写入中断）。加入 `stage` 消除这个冲突，
+/// 与真实数据里 `client_response`/`upstream_response` 等多个 stage 各自
+/// 独立携带 sseEvents 的场景一致。
+type LocatorKey = (String, String, i64);
 
 /// 一个 session 的写入会话：持有 sqlite 连接 + object pool 状态 + v2 的
 /// manifest/sse 分块缓冲。
@@ -263,7 +286,7 @@ impl SessionWriter {
     }
 
     /// 写入一个 entry（含其 head_payload 作为一个伪 stage `__head__` +
-    /// 全部真实 stage + aux facet）。
+    /// 全部真实 stage + aux facet + `scalars` 整体标量）。
     pub fn write_entry(&mut self, entry: &Entry, source_tier: SourceTier) -> Result<(), WriteError> {
         self.source_bytes += estimate_entry_source_bytes(entry);
 
@@ -293,6 +316,22 @@ impl SessionWriter {
                 source_tier_str(source_tier),
             ],
         )?;
+
+        // **Phase 2 复核 blocker 修复**：`Entry.scalars`（`entries_v2` 除
+        // id/session_id 外的全部标量列，含 input_tokens/output_tokens/
+        // cache_read/cache_creation/reasoning_tokens/usage_normalized/
+        // stop_reason/duration_ms/client_stream_open_ms/prev_req_id 等
+        // 诊断标量 + DAG 父指针）此前只挑了 4 个字段写进 `manifest_entry`
+        // 的索引列（供审计/人工核对），其余 ~31 列从未持久化到任何可
+        // 重建位置——v2 初版误以为「manifest_entry 的几个索引列 = 标量
+        // 的全部」，实则 `manifest_entry` 只是**派生的审计视图**，不是
+        // 标量的权威副本。现在把 `scalars` 整体（canonical msgpack）作为
+        // 一个 `kind=scalars` 去重单元持久化，`scalars_obj_id` 记入
+        // `EntryManifest`，reader 读回后回填 `AssembledEntry.scalars`，
+        // 与源 `Entry.scalars` 做 canonical 比较（见
+        // `tests/coldunit_roundtrip_test.rs` 的全字段独立地面真值对比）。
+        let scalars_value = serde_json::Value::Object(entry.scalars.clone());
+        let scalars_obj_id = self.insert_unit(UnitKind::Scalars, &scalars_value)?;
 
         let mut manifest_stages = Vec::with_capacity(entry.stages.len() + 1);
         let mut pending_sse: Vec<EntrySseEvents> = Vec::new();
@@ -327,6 +366,7 @@ impl SessionWriter {
 
         let entry_manifest = EntryManifest {
             entry_id: entry.id.clone(),
+            scalars_obj_id,
             stages: manifest_stages,
             aux: manifest_aux,
         };
@@ -421,7 +461,9 @@ impl SessionWriter {
             }
             Some(EntrySseEvents {
                 entry_id: entry_id.to_string(),
+                stage: stage.to_string(),
                 attempt_index,
+                pointer: occurrence.pointer.clone(),
                 events,
             })
         } else {
@@ -454,7 +496,7 @@ impl SessionWriter {
                 conn: &self.conn,
                 cache: &mut self.flushed_block_cache,
             };
-            self.object_pool.insert(kind, value, &mut reader)
+            self.object_pool.insert(kind, value, &mut reader)?
         };
 
         let obj_id = match outcome {
@@ -534,7 +576,7 @@ impl SessionWriter {
     /// 把一个 entry+attempt 的 [`EntrySseEvents`] 编码成 msgpack 帧，追加
     /// 进 `sse_buffer`；达到阈值则立即 flush。
     fn append_sse_events(&mut self, sse: EntrySseEvents) -> Result<(), WriteError> {
-        let key: LocatorKey = (sse.entry_id.clone(), sse.attempt_index);
+        let key: LocatorKey = (sse.entry_id.clone(), sse.stage.clone(), sse.attempt_index);
         let bytes = rmp_serde::to_vec(&sse).map_err(WriteError::ManifestEncode)?;
         self.sse_buffer.append(key, &bytes);
         if self.sse_buffer.should_flush() {
@@ -578,10 +620,10 @@ impl SessionWriter {
             "INSERT INTO sse_block (block_id, zstd_blob) VALUES (?1, ?2)",
             rusqlite::params![block_id, compressed],
         )?;
-        for ((entry_id, attempt_index), offset, length) in batch {
+        for ((entry_id, stage, attempt_index), offset, length) in batch {
             self.conn.execute(
-                "INSERT INTO sse_locator (entry_id, attempt_index, block_id, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![entry_id, attempt_index, block_id, offset as i64, length as i64],
+                "INSERT INTO sse_locator (entry_id, stage, attempt_index, block_id, offset, length) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![entry_id, stage, attempt_index, block_id, offset as i64, length as i64],
             )?;
         }
         Ok(())
