@@ -60,26 +60,40 @@ def load_entry_payloads(db, eid):
             yield f"aux:{source}", {"$opaque": (dec(b)).decode("utf-8", "replace")}
 
 
+class _ColStream:
+    """一列的流式 zstd 压缩器: 逐值喂 NDJSON, 内存有界, 只留压缩计数。"""
+    __slots__ = ("_sink", "_w")
+    def __init__(self):
+        self._sink = _CountSink()
+        self._w = zstd.ZstdCompressor(compression_params=V2_PARAMS).stream_writer(self._sink)
+    def feed(self, v):
+        self._w.write(json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        self._w.write(b"\n")
+    def close(self):
+        self._w.close()
+        return self._sink.n
+
+class _CountSink:
+    __slots__ = ("n",)
+    def __init__(self): self.n = 0
+    def write(self, b): self.n += len(b); return len(b)
+
 def v2_seal(db, entries):
-    """v2 仿真: 列式转置 + deepExtract + 单列 NDJSON 单 zstd 流 (L19+LDM,win24)。返回总压缩字节。"""
-    columns = defaultdict(list)  # colkey -> list of values (NDJSON per value)
+    """v2 仿真(流式内存有界): 列式转置 + deepExtract + 每列单 zstd 流 (L19+LDM,win24)。"""
+    cols = {}  # colkey -> _ColStream
+    def col(k):
+        s = cols.get(k)
+        if s is None: s = cols[k] = _ColStream()
+        return s
     for eid in entries:
         for stagekey, obj in load_entry_payloads(db, eid):
             hits = defaultdict(list)
             skel = deep_extract(obj, hits)
-            # 骨架入一列
-            columns[f"{stagekey}::skel"].append(skel)
-            # 抽出的 messages/sse 各自入列
+            col(f"{stagekey}::skel").feed(skel)
             for k, vals in hits.items():
-                for v in vals:
-                    columns[f"{stagekey}::{k}"].append(v)
-    total = 0
-    cc = zstd.ZstdCompressor(compression_params=V2_PARAMS)
-    for col, vals in columns.items():
-        # 每值一行 NDJSON, 整列单流压 (忠实 compressColumnVals 的流式逐值)
-        buf = ("\n".join(json.dumps(v, separators=(",", ":"), ensure_ascii=False) for v in vals)).encode("utf-8")
-        total += len(cc.compress(buf))
-    return total
+                cs = col(f"{stagekey}::{k}")
+                for v in vals: cs.feed(v)
+    return sum(cs.close() for cs in cols.values())
 
 
 # ---- 显式去重路线 (analyze.py 口径的精简版) ----

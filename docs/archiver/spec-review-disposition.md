@@ -41,6 +41,6 @@
 - **WAL 长事务拖住 checkpoint**（GPT minor R1）：**降级**。D1 下 TS 分层下线、归档为离线独占操作，可要求归档时服务停写或短事务分批；仍在 NFR 记一句，但不作为主要风险。
 - **FTS 粒度/命中→定位**（architect P4）：**降级/移出**。D2 不做在线搜索，全文索引不在本工具范围（归档查看工具另论）。
 
-## 待实测关闭项
+## 已实测关闭项
 
-- **压缩核 = v2 列式+LDM vs 显式去重**：`exp/head2head.py` 进行中。这是 spec v2 唯一悬而未决的核心技术决策。
+- **压缩核 = 显式去重**（`exp/head2head.py`，findings 见 `exp/report/head2head-findings.md`）：显式去重稳胜 v2 列式+LDM 2–4×，且优势随 session 增大扩大（1445 条：v2 39.2MB vs dedup 9.6MB = 4.07×）。根因是 16MB LDM 窗口天花板——超大会话跨请求重复相距远超窗口，LDM 折不到，去重与距离无关。**修正 ADR 否决 dedup 的结论**（ADR 150 条样本未触窗口天花板）。rust 替换实现压缩核选**显式去重**。
