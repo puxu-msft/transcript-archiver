@@ -1,5 +1,5 @@
-//! `merge-archive` 子命令（plan.md §12，2026-07-16 新增）：增量内容寻址
-//! 合并多个冷单元归档目录为一个。
+//! `merge-archive` 子命令（plan.md §12，2026-07-16 新增；2026-07-16 内存
+//! bug 修复）：增量内容寻址合并多个冷单元归档目录为一个。
 //!
 //! **动机**：同一 session 可能被多次归档（如从 `history.db` 首跑 + 从
 //! 移走的 `history-v2` 再跑），产生多份冷单元。实测同一 `session_id` 的
@@ -12,35 +12,73 @@
 //!   `merge.rs`（跨 HOT/TIER-1/TIER-2 分裂 session 合并）完全同构——
 //!   「同 entry_id 内容一致 = 去重，内容冲突 = 显式报错」，本模块直接
 //!   复用这套判定，不重新实现一遍 canonical 比较。
-//! - [`crate::coldunit::reader::read_cold_unit_entries`]：流式读一个
-//!   冷单元的全部 `AssembledEntry`。
 //! - [`crate::coldunit::reader::AssembledEntry`] 的 `From` 实现（转回
 //!   [`crate::model::Entry`]）。
-//! - [`crate::coldunit::writer::write_cold_unit`]：写 dest 冷单元（内容
+//! - [`crate::coldunit::writer::SessionWriter`]：写 dest 冷单元（内容
 //!   寻址去重自动坍缩共享对象——这正是"合并省空间"的来源，本模块自身
-//!   不做任何对象级去重，只做 entry 级去重后把并集喂给
-//!   `write_cold_unit`）。
+//!   不做任何对象级去重，只做 entry 级去重后把并集喂给写入器）。
 //!
-//! **内存有界**：按 session 处理，一个 session 内只需要记住"已见
-//! entry_id 集合"（`HashMap<String, usize>`，单 session entry 数千级，
-//! 元数据几十字节，可忽略）；不同 session 之间完全独立、不跨 session
-//! 累积状态。**不**把所有 session 的所有 entry 一次性物化——每个 session
-//! 的多份冷单元用 [`crate::coldunit::reader::ColdUnitEntryReader`] 逐条
-//! 流式读取，读一条转换一条，立即喂给去重判定，不会把整个 session 的全部
-//! entry 提前 collect（除了最终交给 `write_cold_unit` 之外——`write_cold_
-//! unit` 本身也是流式消费 `IntoIterator<Item = Entry>`，但去重判定需要
-//! 保留已合并的 `Entry`（用于跨份内容冲突比较），所以单 session 内存
-//! 占用 ≈ 该 session 去重后的全部 entry 大小，这与 `merge.rs::
-//! collect_session_entries` 的内存特性完全一致（同一套实现思路），不是
-//! 本模块引入的新问题。**不**在此基础上再累积"跨 session"的状态。
+//! ## 内存 bug 修复（2026-07-16，真实合并 OOM）
+//!
+//! **现象**：合并真实 `~/.local/share/copilot-api/{cold_units,cold_units_v2}`
+//! 时，小 session 都成功，但遇到大 session（如 `1a1428a4`：322+1445
+//! entry；或 81MB 压缩冷单元）会把内存从 8G 吸到 <500MB 触发 OOM 守卫，
+//! 即便 `--jobs 1` 也一样。
+//!
+//! **根因**：[`crate::coldunit::reader::read_cold_unit_entries`] 读出的
+//! `AssembledEntry` 是**完全展开的**（去重被逆转——大 session 展开内容
+//! 可达 GB 级）。旧实现（`collect_and_merge_session`，已删除）把整个
+//! session 的所有 `AssembledEntry` **一次性物化**进 `Vec<Entry>`（收集
+//! →按 started_at 排序→再整体交给 `write_cold_unit`），峰值内存 = 整
+//! session 展开内容，与 session 大小成正比——「按 entry_id 去重只需一个
+//! `HashMap<entry_id, usize>`」这句话只描述了去重表本身的大小，**展开的
+//! entry 内容本身从未被流式处理过**，这才是 OOM 的真正根因。
+//!
+//! **修法（两遍流式）**：
+//! 1. **第一遍**（[`build_merge_plan`]，只读元数据，代价与 session 大小
+//!    无关）：用 [`crate::coldunit::reader::read_cold_unit_entry_metadata`]
+//!    只读每份冷单元的 `manifest_entry` 表（`entry_id`/`session_id`/
+//!    `started_at`），**不展开任何 stage/object 内容**。按 `entry_id`
+//!    去重（保留先出现的来源），构建一个只含元数据的调度计划
+//!    `Vec<PlannedEntry>`（按 `started_at` 排序）。同一 `entry_id` 出现
+//!    在多个来源时，仍需验证内容一致（`entries_content_equal`）——但只
+//!    对**这一个** entry_id 的具体内容做一次性读取比较，读完立即丢弃，
+//!    不影响其余 entry 的流式特性（这类冲突理论上应为 0 例，真出现也只
+//!    是「一个 entry 的内容」量级，不是「整 session」量级）。
+//! 2. **第二遍**（[`write_merged_session`]，逐 entry 流式）：按调度计划
+//!    排序好的顺序，对每一项调用
+//!    [`crate::coldunit::reader::ColdUnitEntryReader::read_entry_by_id`]
+//!    随机访问读**一个** `AssembledEntry`→转 `Entry`→喂给
+//!    `SessionWriter::write_entry`→该 `Entry` 在本次循环体末尾被
+//!    `drop`，**不** `Vec` 收集全部。峰值内存 = 一个 entry 的展开内容 +
+//!    元数据调度计划（entry 数量 × 几十字节，千级 entry 可忽略），与
+//!    session 大小无关。
+//!
+//! 之所以不能直接复用 `write_cold_unit`（其签名冻结为
+//! `IntoIterator<Item = Entry>`，元素类型不是 `Result`）：第二遍的
+//! 随机访问读取本身可能失败（sqlite 错误/冷单元损坏），若用一个返回
+//! `Entry`（非 `Result`）的迭代器适配，只能在读失败时 `panic!`（`cli.rs`
+//! 现有的 `run_archive`/`archive_one_session_isolated` 正是这样做的）。
+//! 本模块选择直接驱动 [`crate::coldunit::writer::SessionWriter`]
+//! （`create`/`write_entry`/`finish` 均为公开 API），完整保留
+//! `Result` 错误传播，不引入新的 panic 路径（never-swallow-errors）。
+//!
+//! **内存有界**：单 session 合并峰值 = 一个展开 entry + 调度计划元数据
+//! （千级 entry × 几十字节）+ 每个参与合并的冷单元各自的一套
+//! `ColdUnitEntryReader`（内部持有 `object_index`/`manifest_locator`/
+//! `sse_locator` 的定位表——同样只是"整数偏移量表"，不含内容，这是
+//! `ColdUnitEntryReader` 本身在 Phase 2 复核时就已确立的内存特性，不是
+//! 本模块引入的新开销），**不**随 session 展开后的内容总量增长。
+//! `tests::merging_large_synthetic_session_keeps_peak_memory_bounded`
+//! 覆盖回归。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::coldunit::reader::{ReadError, read_cold_unit_entries};
-use crate::coldunit::writer::{WriteError, write_cold_unit};
+use crate::coldunit::reader::{ColdUnitEntryReader, ReadError, read_cold_unit_entry_metadata};
+use crate::coldunit::writer::{SessionWriter, WriteError};
 use crate::ledger::{LedgerError, LedgerRecord, LedgerStore, SourceTier, state_rank};
 use crate::merge::entries_content_equal;
 use crate::model::Entry;
@@ -190,23 +228,40 @@ pub struct MergeArchiveRunReport {
     pub session_reports: Vec<MergedSessionReport>,
 }
 
-/// 收集一个 session 跨给定冷单元文件路径列表的全部 entry，转换为
-/// `Vec<Entry>`，按 `entry_id` 去重（内容冲突显式报错）。
+/// 调度计划里的一条记录：只含元数据，不含任何展开内容——「一个 entry
+/// 该从哪个冷单元文件、用什么 session_id hint 读」，供第二遍
+/// [`write_merged_session`] 驱动随机访问读取。
+struct PlannedEntry {
+    entry_id: String,
+    session_id_hint: Option<String>,
+    started_at: Option<i64>,
+    /// 该 entry 应从 `cold_unit_paths` 的第几个路径读取（下标）。
+    source_index: usize,
+}
+
+/// **两遍流式合并·第一遍**：只读每份冷单元的 `manifest_entry` 元数据
+/// （不展开任何内容），构建按 `entry_id` 去重、按 `started_at` 排序的
+/// 调度计划。
 ///
-/// `cold_unit_paths` 由调用方 [`merge_one_session_isolated`] 组装
-/// （常规 source 目录里的 `<session_id>.db` + 幂等纳入的 dest 旧冷单元，
-/// 见该函数文档的"幂等设计"说明），本函数只负责"给定一组冷单元路径，
-/// 合并成一个去重后的 entry 列表"，不关心这些路径来自哪里。
-fn collect_and_merge_session(
+/// **内容冲突检测**：若同一 `entry_id` 出现在多个来源冷单元，仍需要
+/// 验证「两份内容是否一致」——这一步无法只靠元数据完成，必须临时打开
+/// 两个来源各自的 `ColdUnitEntryReader` 展开这**一个** entry 来比较。
+/// 但这只发生在"同一 entry_id 确实跨多个来源出现"这一理论上罕见的
+/// 分支（正常情况下 entry_id 在不同来源冷单元间应互斥），且比较完
+/// 立即丢弃这两份临时展开的内容——不会影响其余 entry 的流式特性，
+/// 内存代价是"一个 entry 的展开内容"量级，不是"整 session"量级。
+fn build_merge_plan(
     session_id: &str,
     cold_unit_paths: &[PathBuf],
-) -> Result<(Vec<Entry>, MergeArchiveStats), MergeArchiveError> {
-    let mut merged: Vec<Entry> = Vec::new();
+) -> Result<(Vec<PlannedEntry>, MergeArchiveStats), MergeArchiveError> {
+    // entry_id -> (在 plan 里的下标, 该 entry 已确认来自哪个 source_index)，
+    // 供冲突检测时定位「已记录的那份」的具体来源路径。
     let mut seen_ids: HashMap<String, usize> = HashMap::new();
+    let mut plan: Vec<PlannedEntry> = Vec::new();
     let mut stats = MergeArchiveStats::default();
 
-    for cold_path in cold_unit_paths {
-        let reader = read_cold_unit_entries(cold_path).map_err(|source| {
+    for (source_index, cold_path) in cold_unit_paths.iter().enumerate() {
+        let metadata = read_cold_unit_entry_metadata(cold_path).map_err(|source| {
             MergeArchiveError::ReadColdUnit {
                 session_id: session_id.to_string(),
                 path: cold_path.clone(),
@@ -214,37 +269,171 @@ fn collect_and_merge_session(
             }
         })?;
         stats.source_cold_unit_count += 1;
-        for assembled in reader {
-            let assembled = assembled.map_err(|source| MergeArchiveError::ReadColdUnit {
-                session_id: session_id.to_string(),
-                path: cold_path.clone(),
-                source: Box::new(source),
-            })?;
-            let entry: Entry = assembled.into();
+
+        for meta in metadata {
             stats.total_entries_before_dedup += 1;
 
-            if let Some(&existing_idx) = seen_ids.get(&entry.id) {
-                let existing = &merged[existing_idx];
-                if !entries_content_equal(existing, &entry) {
+            if let Some(&existing_plan_idx) = seen_ids.get(&meta.entry_id) {
+                // 同一 entry_id 已出现在更早的来源——按 kick-off 要求，
+                // 只对这一个 entry_id 做一次性展开比较，不影响整体流式
+                // 特性（见本函数文档「内容冲突检测」）。
+                let existing = &plan[existing_plan_idx];
+                let existing_path = &cold_unit_paths[existing.source_index];
+                if !entry_content_equal_across_sources(
+                    session_id,
+                    existing_path,
+                    &existing.entry_id,
+                    existing.session_id_hint.clone(),
+                    cold_path,
+                    &meta.entry_id,
+                    meta.session_id.clone(),
+                )? {
                     return Err(MergeArchiveError::ConflictingDuplicateEntry {
                         session_id: session_id.to_string(),
-                        entry_id: entry.id.clone(),
+                        entry_id: meta.entry_id,
                     });
                 }
                 stats.cross_source_duplicate_count += 1;
                 continue;
             }
-            seen_ids.insert(entry.id.clone(), merged.len());
-            merged.push(entry);
+
+            seen_ids.insert(meta.entry_id.clone(), plan.len());
+            plan.push(PlannedEntry {
+                entry_id: meta.entry_id,
+                session_id_hint: meta.session_id,
+                started_at: meta.started_at,
+                source_index,
+            });
         }
     }
 
     // 按 started_at 排序（与 `merge.rs::collect_session_entries` 同一
-    // 排序键/字段名兼容处理，见 `merge::started_at_of` 文档），保持
-    // 合并结果的时间顺序，便于人工核对/未来离线浏览工具展示。
-    merged.sort_by_key(|e| crate::merge::started_at_of(e).unwrap_or(i64::MAX));
+    // 排序键处理，见 `merge::started_at_of` 文档），保持合并结果的时间
+    // 顺序，便于人工核对/未来离线浏览工具展示。只排序元数据（每条几十
+    // 字节），不涉及任何展开内容。
+    plan.sort_by_key(|p| p.started_at.unwrap_or(i64::MAX));
 
-    Ok((merged, stats))
+    Ok((plan, stats))
+}
+
+/// 展开并比较两个（来自不同冷单元路径的）同 `entry_id` 内容是否一致。
+/// 只在 [`build_merge_plan`] 检测到跨来源 entry_id 重复时调用——这是
+/// 理论上罕见的分支，代价是"打开两个来源冷单元、展开这一个 entry"，
+/// 用完立即丢弃，不驻留进调度计划或任何跨 entry 累积的状态。
+#[allow(clippy::too_many_arguments)]
+fn entry_content_equal_across_sources(
+    session_id: &str,
+    path_a: &Path,
+    entry_id_a: &str,
+    session_id_hint_a: Option<String>,
+    path_b: &Path,
+    entry_id_b: &str,
+    session_id_hint_b: Option<String>,
+) -> Result<bool, MergeArchiveError> {
+    let mut reader_a = ColdUnitEntryReader::open_for_random_access(path_a).map_err(|source| {
+        MergeArchiveError::ReadColdUnit {
+            session_id: session_id.to_string(),
+            path: path_a.to_path_buf(),
+            source: Box::new(source),
+        }
+    })?;
+    let entry_a: Entry = reader_a
+        .read_entry_by_id(entry_id_a, session_id_hint_a)
+        .map_err(|source| MergeArchiveError::ReadColdUnit {
+            session_id: session_id.to_string(),
+            path: path_a.to_path_buf(),
+            source: Box::new(source),
+        })?
+        .into();
+
+    let mut reader_b = ColdUnitEntryReader::open_for_random_access(path_b).map_err(|source| {
+        MergeArchiveError::ReadColdUnit {
+            session_id: session_id.to_string(),
+            path: path_b.to_path_buf(),
+            source: Box::new(source),
+        }
+    })?;
+    let entry_b: Entry = reader_b
+        .read_entry_by_id(entry_id_b, session_id_hint_b)
+        .map_err(|source| MergeArchiveError::ReadColdUnit {
+            session_id: session_id.to_string(),
+            path: path_b.to_path_buf(),
+            source: Box::new(source),
+        })?
+        .into();
+
+    Ok(entries_content_equal(&entry_a, &entry_b))
+}
+
+/// **两遍流式合并·第二遍**：按 [`build_merge_plan`] 产出的调度计划顺序，
+/// 逐条随机访问展开一个 entry → 立即喂给 `SessionWriter` → 该 entry
+/// 在循环体末尾被 drop，绝不 `Vec` 收集全部 entry（这正是 OOM 修复的
+/// 核心）。
+///
+/// 直接驱动 [`SessionWriter`]（而非 `write_cold_unit`），因为第二遍的
+/// 随机访问读取本身可能失败，需要完整的 `Result` 错误传播（见模块级
+/// 文档"为什么不复用 write_cold_unit"）。
+fn write_merged_session(
+    session_id: &str,
+    cold_unit_paths: &[PathBuf],
+    plan: Vec<PlannedEntry>,
+    dest_cold_path: &Path,
+) -> Result<crate::coldunit::writer::ColdUnitHandle, MergeArchiveError> {
+    // 每个参与合并的来源冷单元各自开一个 `ColdUnitEntryReader`（内部
+    // 只是定位表，见模块级文档「内存有界」），按 `source_index` 索引，
+    // 供调度计划里的每一项按需随机访问读取。
+    let mut readers: Vec<Option<ColdUnitEntryReader>> = Vec::with_capacity(cold_unit_paths.len());
+    for path in cold_unit_paths {
+        let reader = ColdUnitEntryReader::open_for_random_access(path).map_err(|source| {
+            MergeArchiveError::ReadColdUnit {
+                session_id: session_id.to_string(),
+                path: path.clone(),
+                source: Box::new(source),
+            }
+        })?;
+        readers.push(Some(reader));
+    }
+
+    let mut writer =
+        SessionWriter::create(dest_cold_path, session_id).map_err(|source| {
+            MergeArchiveError::WriteColdUnit {
+                session_id: session_id.to_string(),
+                source,
+            }
+        })?;
+
+    let mut entry_count = 0usize;
+    for planned in plan {
+        let reader = readers[planned.source_index]
+            .as_mut()
+            .expect("reader 不应被提前取走");
+        let assembled = reader
+            .read_entry_by_id(&planned.entry_id, planned.session_id_hint)
+            .map_err(|source| MergeArchiveError::ReadColdUnit {
+                session_id: session_id.to_string(),
+                path: cold_unit_paths[planned.source_index].clone(),
+                source: Box::new(source),
+            })?;
+        // `entry` 在本次循环体末尾被 drop——展开内容不会累积到下一次
+        // 循环，这是两遍流式设计"峰值内存与 session 大小无关"的关键。
+        let entry: Entry = assembled.into();
+        writer
+            .write_entry(&entry, SourceTier::Merged)
+            .map_err(|source| MergeArchiveError::WriteColdUnit {
+                session_id: session_id.to_string(),
+                source,
+            })?;
+        entry_count += 1;
+    }
+
+    let mut handle = writer
+        .finish(dest_cold_path.to_path_buf())
+        .map_err(|source| MergeArchiveError::WriteColdUnit {
+            session_id: session_id.to_string(),
+            source,
+        })?;
+    handle.stats.entry_count = entry_count;
+    Ok(handle)
 }
 
 /// `merge-archive` 子命令的核心实现：枚举全部 source 目录里的
@@ -379,9 +568,9 @@ fn merge_one_session_isolated(
         cold_unit_paths.push(tmp_old_path.clone());
     }
 
-    let merge_result = collect_and_merge_session(session_id, &cold_unit_paths);
+    let merge_result = build_merge_plan(session_id, &cold_unit_paths);
 
-    let (merged, stats) = match merge_result {
+    let (plan, stats) = match merge_result {
         Ok(v) => v,
         Err(error) => {
             // 合并失败：把旧文件放回原位，不留下"旧数据丢失"的副作用。
@@ -400,16 +589,13 @@ fn merge_one_session_isolated(
         ))?;
     }
 
-    let handle = match write_cold_unit(&cold_path, session_id, merged, SourceTier::Merged) {
+    let handle = match write_merged_session(session_id, &cold_unit_paths, plan, &cold_path) {
         Ok(handle) => handle,
         Err(error) => {
             if had_existing_dest {
                 let _ = std::fs::rename(&tmp_old_path, &cold_path);
             }
-            return Err(MergeArchiveError::WriteColdUnit {
-                session_id: session_id.to_string(),
-                source: error,
-            });
+            return Err(error);
         }
     };
 
@@ -497,6 +683,7 @@ pub fn merge_ledgers(sources: &[PathBuf], dest_ledger_path: &Path) -> Result<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coldunit::writer::write_cold_unit;
     use crate::ledger::SourceTier as LedgerSourceTier;
     use crate::model::Entry;
     use serde_json::json;

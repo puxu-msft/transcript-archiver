@@ -260,6 +260,58 @@ impl BlockCaches {
     }
 }
 
+/// **两遍流式合并（merge-archive OOM 修复）第一遍所需的元数据**：只从
+/// `manifest_entry` 表读 `(entry_id, session_id, started_at)`，**不展开
+/// 任何内容**（不碰 `object_index`/`object_block`/`manifest_block`/
+/// `sse_block`）——真实大 session 展开后内容可达 GB 级，若第一遍就物化
+/// 内容，两遍流式设计毫无意义。见 [`read_cold_unit_entry_metadata`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryMetadata {
+    pub entry_id: String,
+    pub session_id: Option<String>,
+    /// `entries_v2.started_at`（snake_case，HOT/TIER-1 命名）或
+    /// `startedAt`（camelCase，TIER-2 seal 命名）——`manifest_entry.
+    /// started_at` 列本身在写入时已经统一取自 `Entry.scalars` 的两种
+    /// 命名之一（见 `coldunit::writer::SessionWriter::write_entry`），
+    /// 这里读出来的就是该统一后的单一整数值，不需要调用方再处理命名
+    /// 差异。
+    pub started_at: Option<i64>,
+}
+
+/// **merge-archive 两遍流式合并第一遍**：只读一个冷单元的 `manifest_entry`
+/// 元数据（entry_id/session_id/started_at），**不展开任何 stage/object
+/// 内容**——这是本函数与 [`read_cold_unit_entries`] 的关键区别：后者
+/// 逐条产出完全展开的 `AssembledEntry`（去重被逆转，单个大 entry 展开
+/// 后可达数十到数百 MB），前者只碰 `manifest_entry` 这张轻量标量表
+/// （每行几十字节），代价与 session 大小基本无关。
+///
+/// 调用方（`merge_archive`）用这一遍构建"按 entry_id 去重、按
+/// started_at 排序"的调度计划（只含元数据，内存占用 ≈ entry 数量 ×
+/// 几十字节，千级 entry 可忽略），再用第二遍
+/// [`ColdUnitEntryReader::read_entry_by_id`] 按需逐条展开内容、立即
+/// 喂给 `write_cold_unit` 消费后丢弃，从而让峰值内存与 session 展开
+/// 后的总大小无关。
+pub fn read_cold_unit_entry_metadata(
+    path: impl AsRef<Path>,
+) -> Result<Vec<EntryMetadata>, ReadError> {
+    let conn = Connection::open_with_flags(path.as_ref(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    format::read_format_version(&conn)?;
+
+    let mut stmt = conn.prepare(
+        "SELECT entry_id, session_id, started_at FROM manifest_entry ORDER BY entry_id",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(EntryMetadata {
+                entry_id: row.get(0)?,
+                session_id: row.get(1)?,
+                started_at: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// 只读打开一个冷单元文件并重建整个 session（**一次性物化全部 entry**，
 /// 见 [`read_cold_unit_entries`] 的流式版本，用于内存敏感场景如 Phase 3
 /// 校验闸门）。
@@ -413,6 +465,38 @@ impl ColdUnitEntryReader {
     /// 该冷单元的 session_id（`cold_meta` 记录的值）。
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// **merge-archive 两遍流式合并**公开构造函数：与
+    /// [`read_cold_unit_entries`] 打开的是同一种读取器，命名区分是为了
+    /// 让调用方（`merge_archive`）的调用点明确表达"我打算用
+    /// `read_entry_by_id` 做随机访问，不是顺序 `Iterator` 消费"这个
+    /// 意图——两者行为完全等价（`open` 本身不区分用途，只是建好定位表
+    /// 后交给调用方决定怎么访问）。
+    pub fn open_for_random_access(path: impl AsRef<Path>) -> Result<Self, ReadError> {
+        Self::open(path)
+    }
+
+    /// **merge-archive 两遍流式合并第二遍**：按 `entry_id` 随机访问、
+    /// 展开重建**单个** `AssembledEntry`（不消耗内部的顺序迭代游标
+    /// `entry_rows`，与 `Iterator::next` 互不干扰，可交替调用）。
+    ///
+    /// 调用方应在第一遍（[`read_cold_unit_entry_metadata`]）构建的
+    /// 「entry_id → 排序位置」调度计划驱动下，按需逐条调用本方法、
+    /// 读一条转换一条立即丢弃——绝不应该反过来对同一个 `entry_id` 收集
+    /// 一整批 `AssembledEntry` 再统一处理（那样峰值内存又回到"整 session
+    /// 展开内容"的量级，等于没修）。
+    ///
+    /// `session_id_hint` 是调用方从元数据阶段已知的该 entry 的
+    /// `session_id`（[`EntryMetadata::session_id`]）；本方法不重新查询
+    /// `manifest_entry` 表拿 session_id（避免多一次往返），直接把
+    /// hint 原样回填进 `AssembledEntry::session_id`。
+    pub fn read_entry_by_id(
+        &mut self,
+        entry_id: &str,
+        session_id_hint: Option<String>,
+    ) -> Result<AssembledEntry, ReadError> {
+        self.read_one(entry_id.to_string(), session_id_hint)
     }
 
     fn read_one(
