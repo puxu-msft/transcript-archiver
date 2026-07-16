@@ -105,7 +105,7 @@
 
 阶段收尾（必须做，不要跳过）：
 - 对真实 exp/ 采样 top-3 session（1a1428a4/e6ffc6de/aca9db5c，与 head2head-findings.md 表格一致；只读访问 ~/.local/share/copilot-api/history.db 或其安全拷贝）跑一次真实集成测试，产出实际压缩比数字，核对是否 ≥ 20×（AC2）。
-- 对同一批大 session 做一次 AC5 基准（单 session ≤5 分钟、内存峰值 ≤4GB RSS），记录结果（建议写入一份基准记录文档或测试输出留痕）。
+- 对同一批大 session 做一次 AC5 基准（单 session ≤5 分钟；组合 MemAvailable、cgroup v2 余量和 PSI，运行期间不得进入 critical 压力；RSS 仅记录），保存结果。
 - 对 object_block 阈值做 4MB/8MB/16MB 三档敏感性粗测，把结论和最终选定阈值记入代码注释。
 - 冻结 Phase 2 出口接口：coldunit::writer::write_cold_unit / coldunit::reader::read_cold_unit 的函数签名，以及 LedgerRecord 结构体定义（哪怕 Phase 5 才真正实现存储）——这是 Phase 3/4 并行开工的前提，请明确在汇报里给出这两个签名/类型定义的最终形态。
 
@@ -186,7 +186,7 @@
 3. src/cli.rs 补 status/resume 子命令。
 4. 可观测输出：每 session 归档报告包含压缩比、去重率、碰撞数、耗时、内存峰值字段。
 
-测试重点：tests/idempotent_resume_test.rs 必须覆盖「归档流程在 archived-not-deleted 状态后进程被杀，重跑后不重复写冷单元、能继续走到 deleted」这一核心场景，对 Phase 3 delete 路径与 Phase 4 吸收路径各测一次。此外补一次 **AC5 端到端基准**：对真实 top-3 session 跑完整流水线（select→写→双重 verify→删除→ledger），--release 下计时 + /proc/self/status VmHWM 采样，验证 ≤5min / ≤4GB RSS（Phase 2 只测了孤立压缩核，须在集成双重校验+ledger 开销后复核，避免回归）。
+测试重点：tests/idempotent_resume_test.rs 必须覆盖「归档流程在 archived-not-deleted 状态后进程被杀，重跑后不重复写冷单元、能继续走到 deleted」这一核心场景，对 Phase 3 delete 路径与 Phase 4 吸收路径各测一次。此外补一次 **AC5 端到端基准**：对真实 top-3 session 跑完整流水线（select→写→双重 verify→删除→ledger），--release 下计时，采集 MemAvailable/cgroup/PSI 与 VmHWM，验证 ≤5min 且不进入 critical 压力（Phase 2 只测了孤立压缩核，须在集成双重校验+ledger 开销后复核，避免回归）。
 
 验收：AC4（ledger 状态机重入部分）、NFR5（可观测）、NFR6（幂等/可恢复）。
 

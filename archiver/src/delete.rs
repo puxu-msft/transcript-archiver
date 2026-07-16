@@ -47,6 +47,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 
+use crate::memory_pressure::{MemoryPressureConfig, MemoryPressureError, MemoryPressureMonitor};
 use crate::verify::{self, VerifyError, VerifySources};
 
 /// 删除流水线相关的错误。**任何一个变体都代表「删除未执行/未完成，源
@@ -87,6 +88,9 @@ pub enum DeleteError {
 
     #[error("查询磁盘可用空间失败: {0}")]
     DiskSpace(#[source] std::io::Error),
+
+    #[error("内存压力守卫在删源前中止: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
 
     #[error(
         "跨层删除已提交（数据库行已清理），但物理 seal 文件删除失败（file={file}）: {source} —— 可安全重试（文件已不存在时删除是幂等 no-op，重试只会再次尝试删除同一个文件）"
@@ -334,6 +338,7 @@ fn delete_session_with_maintenance(
         }
     }
 
+    MemoryPressureMonitor::system(MemoryPressureConfig::default()).ensure_not_critical()?;
     conn.execute("BEGIN IMMEDIATE", [])?;
     let outcome = run_delete_transaction_with_gc(conn, session_id, maintain_immediately);
     match outcome {
@@ -753,6 +758,8 @@ pub fn delete_merged_or_legacy_session(
         session_id: session_id.to_string(),
         ..Default::default()
     };
+
+    MemoryPressureMonitor::system(MemoryPressureConfig::default()).ensure_not_critical()?;
 
     if let Some(hot_conn) = sources.hot {
         report.hot = Some(delete_one_layer_in_transaction(hot_conn, session_id)?);

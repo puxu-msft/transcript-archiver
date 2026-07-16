@@ -1,7 +1,7 @@
 //! **AC5 端到端复核基准**（plan.md §8 TDD 步骤 9）：对真实 top-3 session
 //! 跑一次**完整流水线**（select → 写冷单元 → 强制 verify → 确认 → 删除 →
 //! ledger），`--release` + `/proc/self/status` VmHWM 采样，验收
-//! ≤5min/≤4GB。
+//! ≤5min，且运行期间不得进入 critical 内存压力。
 //!
 //! **与 `top3_sessions_benchmark.rs` 的区别**：那个文件只测「压缩核」
 //! 孤立路径（`write_cold_unit` 单步）；本文件测**端到端整条流水线**
@@ -27,6 +27,9 @@ use std::time::Instant;
 
 use archiver::cli::{run_archive, run_ledger_status};
 use archiver::ledger::LedgerState;
+use archiver::memory_pressure::{
+    MemoryPressureConfig, MemoryPressureLevel, classify_pressure, read_system_snapshot,
+};
 use rusqlite::Connection;
 
 /// top-3 采样 session（与 `tests/top3_sessions_benchmark.rs`/
@@ -147,6 +150,7 @@ fn ac5_end_to_end_full_pipeline_benchmark() {
     let extract_start = Instant::now();
     extract_top3_to_copy(&real_db_path, &hot_copy_path);
     println!("抽取耗时: {:?}", extract_start.elapsed());
+    let source_working_set_bytes = std::fs::metadata(&hot_copy_path).unwrap().len();
 
     let present_ids: Vec<String> = {
         let conn = Connection::open(&hot_copy_path).unwrap();
@@ -243,9 +247,17 @@ fn ac5_end_to_end_full_pipeline_benchmark() {
 
     if let (Some(b), Some(a)) = (baseline_hwm, after_hwm) {
         let delta_mb = a.saturating_sub(b) as f64 / 1024.0;
+        println!("端到端流水线内存峰值增量: {delta_mb:.2}MB（仅观测，不设固定 GiB 上限）");
+        let delta_bytes = a.saturating_sub(b) * 1024;
         assert!(
-            delta_mb < 4096.0,
-            "端到端流水线内存峰值增量 {delta_mb:.2}MB 超出 AC5 的 4GB 上限"
+            delta_bytes < source_working_set_bytes,
+            "端到端 VmHWM 增量 {delta_bytes} bytes 超过固定 corpus 物理字节 {source_working_set_bytes}，疑似重新引入全量物化；这是 workload-scaled 回归门，不是生产固定内存上限"
         );
     }
+    let pressure_snapshot = read_system_snapshot().expect("Linux 内存压力信号应可读");
+    assert_ne!(
+        classify_pressure(&pressure_snapshot, &MemoryPressureConfig::default()),
+        MemoryPressureLevel::Critical,
+        "端到端基准结束时系统/cgroup 已进入 critical 内存压力"
+    );
 }

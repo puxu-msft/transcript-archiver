@@ -21,6 +21,7 @@ pub mod db;
 pub mod dedup;
 pub mod delete;
 pub mod ledger;
+pub mod memory_pressure;
 pub mod merge;
 pub mod model;
 pub mod normalize;

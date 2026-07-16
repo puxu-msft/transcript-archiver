@@ -10,8 +10,11 @@
 
 use std::path::Path;
 
-use archiver::cli::{run_archive_legacy, run_archive_legacy_parallel};
+use archiver::cli::{
+    run_archive_legacy, run_archive_legacy_parallel, run_archive_legacy_parallel_with_memory_config,
+};
 use archiver::ledger::LedgerState;
+use archiver::memory_pressure::MemoryPressureConfig;
 use rusqlite::Connection;
 
 fn make_empty_hot_db(dir: &Path, name: &str) -> std::path::PathBuf {
@@ -102,18 +105,28 @@ fn parallel_legacy_run_matches_serial_run_for_multi_session_fixture() {
     )
     .unwrap();
 
-    assert!(failures.is_empty(), "健康 fixture 不应产生任何失败: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "健康 fixture 不应产生任何失败: {failures:?}"
+    );
 
     let mut serial_ids = serial_report.processed_session_ids.clone();
     let mut parallel_ids = parallel_report.processed_session_ids.clone();
     serial_ids.sort();
     parallel_ids.sort();
-    assert_eq!(serial_ids, parallel_ids, "并行与串行应产出相同的 session 集合");
+    assert_eq!(
+        serial_ids, parallel_ids,
+        "并行与串行应产出相同的 session 集合"
+    );
 
     for session_id in &parallel_report.processed_session_ids {
         let cold_path = cold_unit_dir_parallel.join(format!("{session_id}.db"));
         let assembled = archiver::coldunit::reader::read_cold_unit(&cold_path).unwrap();
-        assert_eq!(assembled.entries.len(), 2, "session {session_id} 应恰好 2 个 entry");
+        assert_eq!(
+            assembled.entries.len(),
+            2,
+            "session {session_id} 应恰好 2 个 entry"
+        );
     }
 }
 
@@ -142,7 +155,11 @@ fn parallel_legacy_run_reaches_deleted_state_and_ledger_is_consistent() {
 
     let ledger = archiver::ledger::LedgerStore::open(&ledger_db).unwrap();
     let records = ledger.list_all().unwrap();
-    assert_eq!(records.len(), 5, "ledger 应含全部 5 个 session 的记录（无并发写丢失）");
+    assert_eq!(
+        records.len(),
+        5,
+        "ledger 应含全部 5 个 session 的记录（无并发写丢失）"
+    );
     for record in &records {
         assert_eq!(record.state, LedgerState::Deleted);
     }
@@ -194,4 +211,45 @@ fn parallel_legacy_run_skips_failed_session_but_completes_others() {
         ],
         "失败的 legacy-sess-0002 不应出现在已处理列表里，其余 4 个应正常完成"
     );
+}
+
+#[test]
+fn critical_memory_pressure_defers_all_legacy_sessions_without_writing_or_deleting_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_db = make_empty_hot_db(dir.path(), "history.db");
+    let tier1_db = make_tier1_db_with_sessions(dir.path(), "archive.db", 3, 2);
+    let cold_unit_dir = dir.path().join("cold");
+    let ledger_db = dir.path().join("ledger.db");
+    let pressure_config = MemoryPressureConfig {
+        critical_available_ratio: 1.0,
+        critical_psi_some_avg10: f64::INFINITY,
+        critical_psi_full_avg10: f64::INFINITY,
+        ..MemoryPressureConfig::default()
+    };
+
+    let (report, failures) = run_archive_legacy_parallel_with_memory_config(
+        &hot_db,
+        &tier1_db,
+        dir.path(),
+        &cold_unit_dir,
+        &ledger_db,
+        true,
+        4,
+        pressure_config,
+    )
+    .unwrap();
+
+    assert!(report.processed_session_ids.is_empty());
+    assert_eq!(failures.len(), 3);
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.error.contains("critical"))
+    );
+    assert_eq!(std::fs::read_dir(&cold_unit_dir).unwrap().count(), 0);
+    let conn = Connection::open(&tier1_db).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM entries_v2", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 6, "critical 压力下 TIER-1 源必须原样保留");
 }

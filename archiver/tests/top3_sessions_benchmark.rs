@@ -3,7 +3,7 @@
 //! 1a1428a4/e6ffc6de/aca9db5c，对应 `head2head-findings.md` 表格）跑
 //! 「HOT 只读解析 → 去重 → 写冷单元」全链路，产出：
 //! - 真实压缩比数字（核对 AC2 ≥ 20×，且优于 v2 列式+LDM 的 2–4× 头条）。
-//! - AC5 基准（单 session ≤5 分钟、内存峰值 ≤4GB RSS）。
+//! - AC5 基准（单 session ≤5 分钟，运行时不得进入 critical 内存压力）。
 //!
 //! **只读安全**：全程通过 `archiver::db::connection::open_readonly`
 //! （`mode=ro` URI + `PRAGMA query_only=1`）打开真实
@@ -23,6 +23,9 @@ use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::connection::open_readonly;
 use archiver::db::hot::read_entry;
 use archiver::ledger::SourceTier;
+use archiver::memory_pressure::{
+    MemoryPressureConfig, MemoryPressureLevel, classify_pressure, read_system_snapshot,
+};
 
 /// 真实 history.db 路径（用户机器上的实际部署路径）。若不存在（例如在
 /// CI/无该文件的机器上误跑了 `--ignored`），测试会给出明确的跳过说明
@@ -162,11 +165,19 @@ fn top3_sessions_compression_ratio_and_ac5_benchmark() {
         );
         if let (Some(b), Some(a)) = (baseline_hwm, after_hwm) {
             let delta_mb = a.saturating_sub(b) as f64 / 1024.0;
+            println!("  VmHWM 增量 {delta_mb:.2}MB（仅观测，不设固定 GiB 上限）");
+            let delta_bytes = a.saturating_sub(b) * 1024;
             assert!(
-                delta_mb < 4096.0,
-                "session {short_id} 内存峰值增量 {delta_mb:.2}MB 超出 AC5 的 4GB 上限"
+                delta_bytes < real_disk_bytes.max(0) as u64,
+                "session {short_id} VmHWM 增量 {delta_bytes} bytes 超过其压缩源 payload {real_disk_bytes} bytes，疑似重新引入全量物化；这是 workload-scaled 回归门，不是生产固定内存上限"
             );
         }
+        let pressure_snapshot = read_system_snapshot().expect("Linux 内存压力信号应可读");
+        assert_ne!(
+            classify_pressure(&pressure_snapshot, &MemoryPressureConfig::default()),
+            MemoryPressureLevel::Critical,
+            "session {short_id} 结束时系统/cgroup 已进入 critical 内存压力"
+        );
     }
 }
 

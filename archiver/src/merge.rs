@@ -52,6 +52,7 @@ use thiserror::Error;
 use crate::db::hot::{self, HotReadError};
 use crate::db::seal_reader::{self, SealReadError};
 use crate::db::tier1::{self, Tier1ReadError};
+use crate::memory_pressure::{MemoryPressureConfig, MemoryPressureError, MemoryPressureMonitor};
 use crate::model::Entry;
 
 #[derive(Debug, Error)]
@@ -64,6 +65,9 @@ pub enum MergeError {
 
     #[error(transparent)]
     Seal(#[from] SealReadError),
+
+    #[error("内存压力守卫中止跨层合并: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
 
     #[error(
         "同一 entry_id 在多个来源层里出现且内容不一致（entry_id={entry_id}），这违反了跨层数据不重叠的假设，须人工核实"
@@ -136,6 +140,7 @@ pub fn collect_session_entries(
     let mut merged: Vec<Entry> = Vec::new();
     let mut seen_ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut stats = MergeStats::default();
+    let pressure_monitor = MemoryPressureMonitor::system(MemoryPressureConfig::default());
 
     let mut append_entry = |entry: Entry, count_field: &mut usize| -> Result<(), MergeError> {
         *count_field += 1;
@@ -157,6 +162,7 @@ pub fn collect_session_entries(
     if let Some(hot_conn) = sources.hot {
         let ids = hot::list_entry_ids_for_session(hot_conn, session_id)?;
         for id in ids {
+            pressure_monitor.ensure_not_critical()?;
             let entry = hot::read_entry(hot_conn, &id)?;
             append_entry(entry, &mut stats.hot_count)?;
         }
@@ -165,6 +171,7 @@ pub fn collect_session_entries(
     if let Some((tier1_conn, seal_dir)) = sources.tier1 {
         let ids = hot::list_entry_ids_for_session(tier1_conn, session_id)?;
         for id in ids {
+            pressure_monitor.ensure_not_critical()?;
             let entry = tier1::read_tier1_entry(tier1_conn, seal_dir, &id)?;
             append_entry(entry, &mut stats.tier1_count)?;
         }
@@ -179,6 +186,7 @@ pub fn collect_session_entries(
             seal_path.to_str().unwrap_or_default(),
         )?;
         for entry in entries {
+            pressure_monitor.ensure_not_critical()?;
             // **2 minor 修复之一（Phase 5 收尾，G5 自包含守卫）**：TIER-2
             // seal 文件按约定"一个文件对应一个 session"，但这只是约定、
             // 不是数据库约束强制的不变量——append 前显式断言
@@ -221,7 +229,10 @@ pub fn collect_session_entries(
 /// 从 `Entry.scalars` 里取 `started_at`（snake_case，HOT/TIER-1）或
 /// `startedAt`（camelCase，TIER-2 seal）——见上方排序逻辑的字段名差异
 /// 说明。
-fn started_at_of(entry: &Entry) -> Option<i64> {
+///
+/// `pub(crate)`：`crate::merge_archive`（§12）合并多份冷单元产出的
+/// `Entry` 列表时复用同一个排序键，不重新实现一遍字段名兼容逻辑。
+pub(crate) fn started_at_of(entry: &Entry) -> Option<i64> {
     entry
         .scalars
         .get("started_at")
@@ -232,7 +243,11 @@ fn started_at_of(entry: &Entry) -> Option<i64> {
 /// 比较两个 `Entry` 内容是否一致（用于跨层重复 entry_id 的冲突检测）。
 /// 用 canonical 比较（`serde_json::Value::eq`，key 顺序不敏感），因为
 /// 不同来源层读出的 JSON 序列化顺序可能不同，但语义应等价。
-fn entries_content_equal(a: &Entry, b: &Entry) -> bool {
+///
+/// `pub(crate)`：`crate::merge_archive`（§12 merge-archive 增量合并冷单元
+/// 归档）复用同一套「entry_id 去重 + 内容冲突判定」语义，不重新实现一遍
+/// canonical 比较逻辑（`battle-tested-over-hand-rolled`/DRY）。
+pub(crate) fn entries_content_equal(a: &Entry, b: &Entry) -> bool {
     a.id == b.id
         && a.session_id == b.session_id
         && crate::verify::canonical_eq(

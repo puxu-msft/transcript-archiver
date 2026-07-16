@@ -6,6 +6,9 @@ use archiver::cli::{
 };
 use clap::Parser;
 
+use archiver::config::Config;
+use archiver::memory_pressure::system_pressure_summary;
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -50,7 +53,13 @@ fn main() -> anyhow::Result<()> {
         } => {
             let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
             let jobs = jobs.unwrap_or_else(default_parallel_jobs);
-            println!("archive: 并行度 --jobs={jobs}（默认 min(CPU 核数, 4)，大 session 较多/内存紧张时应显式调低）");
+            println!(
+                "archive: 最大并行度 --jobs={jobs}；运行时会按 MemAvailable、cgroup 余量和 PSI 自动降载，critical 时停止新 session"
+            );
+            println!(
+                "archive: 内存压力 {}",
+                system_pressure_summary(&Config::default().memory_pressure)?
+            );
             let (report, failures) = run_archive_parallel(
                 &hot_db,
                 tier1_db.as_deref(),
@@ -131,7 +140,13 @@ fn main() -> anyhow::Result<()> {
         } => {
             let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
             let jobs = jobs.unwrap_or_else(default_parallel_jobs);
-            println!("archive-legacy: 并行度 --jobs={jobs}（默认 min(CPU 核数, 4)，大 session 较多/内存紧张时应显式调低）");
+            println!(
+                "archive-legacy: 最大并行度 --jobs={jobs}；运行时会按 MemAvailable、cgroup 余量和 PSI 自动降载，critical 时停止新 session"
+            );
+            println!(
+                "archive-legacy: 内存压力 {}",
+                system_pressure_summary(&Config::default().memory_pressure)?
+            );
             let (report, failures) = run_archive_legacy_parallel(
                 &hot_db,
                 &tier1_db,

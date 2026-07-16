@@ -51,7 +51,7 @@ Spec/Plan 定稿,Phase 0-5 实现 + 终审收尾 3 项(AC7 接通/幂等窗口/A
 - AC2 聚合压缩比 ≥20×:✅ 26.85×(Phase 2 实测)
 - AC3 dry-run 准确 + 事务删除 + 回收变小:✅(Phase 3)
 - AC4 四闸门 + ledger 中断重入:⚠️ 四闸门 ✅;幂等重入**待 major #2 修复**(干净边界已覆盖,删后未记账窗口未覆盖)
-- AC5 单 session ≤5min/≤4GB:✅ 实测单 session ≤67s、内存 359MB(端到端基准抓到并修了 9.4GB collect bug)
+- AC5 单 session ≤5min + 运行时压力守卫:✅ 已移除固定 4GB RSS 门槛；按 MemAvailable、cgroup 余量和 PSI 自适应降并发/清缓存/critical 安全中止，RSS 仅作观测。历史端到端基准曾抓到 9.4GB collect bug。
 - AC6 完整性校验命令:🔄 **进行中**(底层能力已在)
 - AC7 遗留吸收端到端:⚠️ CLI 已接(16c3854),**待终验确认真端到端达标**
 

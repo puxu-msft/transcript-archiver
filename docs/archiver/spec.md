@@ -142,7 +142,7 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 - AC2 对 exp/ 采样 top-3 session（含 1445 条超大会话），整体压缩比 **≥ 20×**（对照 PoC 45.6× 留安全边际），且优于 v2 列式+LDM。
 - AC3 dry-run 准确预告删除范围 + 回收空间（**含** msg_blob 孤儿）；实删在事务内完成，校验未过不删，VACUUM 后 history.db 文件实际变小。
 - AC4 删源四闸门齐备（dry-run / 强制校验 / 显式确认 / 冷单元已落持久存储）；ledger 状态机可从中断点重入。
-- AC5 单 session（≤ ~2GB，取 exp 最大档）归档 **≤ 5 分钟**，内存峰值有界 **≤ 4GB RSS**（目标部署机可用内存有限、历史多次 OOM；此上限待与用户确认部署环境后可微调）。
+- AC5 单 session（≤ ~2GB，取 exp 最大档）归档 **≤ 5 分钟**；内存验收不采用固定进程 GiB 上限，而要求运行时组合主机 `MemAvailable`、当前 cgroup v2 剩余额度和 memory PSI：normal 按请求并发运行，elevated 自动降低新 session 并发并释放可重建缓存，critical 停止派发或在流式边界安全中止且绝不删源。RSS/VmHWM 继续记录为观测指标，不作为跨机器固定阈值。
 - AC6 冷单元完整性校验命令能检出人为损坏；格式版本读取兼容。
 - AC7 遗留数据吸收（FR7）：能读取 TIER-1 `archive.db` 与 TIER-2 `archive-t2-*.db` 并无损重归档；跨 HOT/TIER-1 分裂的 session 合并为完整 session（还原后 entry 集合 = 三层并集，无重无漏）；吸收后遗留文件在校验通过后回收。
 

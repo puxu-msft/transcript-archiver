@@ -23,6 +23,9 @@ use crate::coldunit::manifest_model::{
 use crate::dedup::hasher::canonical_msgpack;
 use crate::dedup::object_pool::{FlushedReader, InsertOutcome, ObjectPool};
 use crate::ledger::SourceTier;
+use crate::memory_pressure::{
+    MemoryPressureConfig, MemoryPressureError, MemoryPressureLevel, MemoryPressureMonitor,
+};
 use crate::model::Entry;
 use crate::model::message::{UnitKind, extract_units};
 use crate::normalize::strip_volatile;
@@ -55,6 +58,16 @@ pub enum WriteError {
 
     #[error("读取已落盘对象字节失败（冷单元内部一致性异常，可能已损坏）: {0}")]
     FlushedRead(#[from] crate::dedup::object_pool::FlushedReadError),
+
+    #[error("内存压力守卫中止冷单元写入: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
+
+    #[error("冷单元写入失败后清理未完成文件也失败（原错误: {original}；清理错误: {cleanup}）")]
+    CleanupAfterFailure {
+        original: Box<WriteError>,
+        #[source]
+        cleanup: std::io::Error,
+    },
 }
 
 /// 一个 session 的归档统计（NFR5 可观测字段的一部分，供调用方汇总进
@@ -146,6 +159,10 @@ impl FlushedBlockCache {
         }
     }
 
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+
     /// 返回指向缓存内已解压字节的**借用**，不做任何拷贝（性能关键——见
     /// 下方「性能修复」说明）。
     ///
@@ -233,6 +250,7 @@ pub struct SessionWriter {
     estimate_source_bytes: bool,
     manifest_buffer: EntryBlockBuffer<String>,
     sse_buffer: EntryBlockBuffer<LocatorKey>,
+    pressure_monitor: MemoryPressureMonitor,
 }
 
 impl SessionWriter {
@@ -305,6 +323,7 @@ impl SessionWriter {
             estimate_source_bytes: source_bytes.is_none(),
             manifest_buffer: EntryBlockBuffer::new(threshold_bytes),
             sse_buffer: EntryBlockBuffer::new(threshold_bytes),
+            pressure_monitor: MemoryPressureMonitor::system(MemoryPressureConfig::default()),
         })
     }
 
@@ -315,6 +334,13 @@ impl SessionWriter {
         entry: &Entry,
         source_tier: SourceTier,
     ) -> Result<(), WriteError> {
+        match self.pressure_monitor.ensure_not_critical()? {
+            MemoryPressureLevel::Elevated | MemoryPressureLevel::Unknown => {
+                self.flushed_block_cache.clear();
+            }
+            MemoryPressureLevel::Normal => {}
+            MemoryPressureLevel::Critical => unreachable!("critical 必须返回错误"),
+        }
         if self.estimate_source_bytes {
             self.source_bytes += estimate_entry_source_bytes(entry);
         }
@@ -567,6 +593,7 @@ impl SessionWriter {
     /// 追加过的哈希列表」（O(本批次对象数)），而不是扫描整个
     /// `DedupTable`（O(session 至今全部唯一对象数)）。
     fn flush_object_kind(&mut self, kind: UnitKind) -> Result<(), WriteError> {
+        self.pressure_monitor.ensure_not_critical()?;
         let (raw_bytes, to_flush) = self
             .object_pool
             .buffers_mut()
@@ -639,6 +666,7 @@ impl SessionWriter {
     }
 
     fn flush_manifest_buffer(&mut self) -> Result<(), WriteError> {
+        self.pressure_monitor.ensure_not_critical()?;
         let (raw_bytes, batch) = self.manifest_buffer.take_buffer();
         if raw_bytes.is_empty() {
             return Ok(());
@@ -661,6 +689,7 @@ impl SessionWriter {
     }
 
     fn flush_sse_buffer(&mut self) -> Result<(), WriteError> {
+        self.pressure_monitor.ensure_not_critical()?;
         let (raw_bytes, batch) = self.sse_buffer.take_buffer();
         if raw_bytes.is_empty() {
             return Ok(());
@@ -713,6 +742,7 @@ impl SessionWriter {
         // 这里的写入路径本身是 fsync 过的）。`PRAGMA wal_checkpoint`
         // 返回一行结果（busy/log/checkpointed 三个整数），必须用
         // query_row 而非 execute。
+        self.pressure_monitor.ensure_not_critical()?;
         self.conn.execute("COMMIT", [])?;
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
@@ -790,12 +820,18 @@ where
     let mut writer = SessionWriter::create(&path, session_id)?;
     let mut entry_count = 0usize;
     for entry in entries {
-        writer.write_entry(&entry, source_tier)?;
+        if let Err(error) = writer.write_entry(&entry, source_tier) {
+            drop(writer);
+            return cleanup_incomplete_cold_unit(&path, error);
+        }
         entry_count += 1;
         // `entry` 在此处作用域结束时被 drop，其内部的 messages/stages
         // 等大字段不会累积到下一次循环——这是流式接口内存有界的关键。
     }
-    let mut handle = writer.finish(path)?;
+    let mut handle = match writer.finish(path.clone()) {
+        Ok(handle) => handle,
+        Err(error) => return cleanup_incomplete_cold_unit(&path, error),
+    };
     handle.stats.entry_count = entry_count;
     Ok(handle)
 }
@@ -818,17 +854,49 @@ where
     let mut writer = SessionWriter::create_with_source_bytes(&path, session_id, source_bytes)?;
     let mut entry_count = 0usize;
     for entry in entries {
-        writer.write_entry(&entry, source_tier)?;
+        if let Err(error) = writer.write_entry(&entry, source_tier) {
+            drop(writer);
+            return cleanup_incomplete_cold_unit(&path, error);
+        }
         entry_count += 1;
     }
-    let mut handle = writer.finish(path)?;
+    let mut handle = match writer.finish(path.clone()) {
+        Ok(handle) => handle,
+        Err(error) => return cleanup_incomplete_cold_unit(&path, error),
+    };
     handle.stats.entry_count = entry_count;
     Ok(handle)
+}
+
+fn cleanup_incomplete_cold_unit(
+    path: &Path,
+    original: WriteError,
+) -> Result<ColdUnitHandle, WriteError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Err(original),
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(original),
+        Err(cleanup) => Err(WriteError::CleanupAfterFailure {
+            original: Box::new(original),
+            cleanup,
+        }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn minimal_entry(id: &str) -> Entry {
+        Entry {
+            id: id.to_string(),
+            session_id: Some("s1".to_string()),
+            scalars: serde_json::Map::new(),
+            head_payload: json!({"messages": [{"role": "user", "content": id}]}),
+            stages: Vec::new(),
+            aux: Vec::new(),
+        }
+    }
 
     #[test]
     fn create_rejects_existing_file() {
@@ -837,5 +905,30 @@ mod tests {
         std::fs::write(&path, b"existing").unwrap();
         let result = SessionWriter::create(&path, "s1");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn critical_pressure_mid_write_rolls_back_and_cleanup_removes_partial_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db");
+        let mut writer = SessionWriter::create(&path, "s1").unwrap();
+        writer
+            .write_entry(&minimal_entry("e1"), SourceTier::Hot)
+            .unwrap();
+        writer.pressure_monitor = MemoryPressureMonitor::system(MemoryPressureConfig {
+            critical_available_ratio: 1.0,
+            critical_psi_some_avg10: f64::INFINITY,
+            critical_psi_full_avg10: f64::INFINITY,
+            ..MemoryPressureConfig::default()
+        });
+
+        let error = writer
+            .write_entry(&minimal_entry("e2"), SourceTier::Hot)
+            .unwrap_err();
+        assert!(matches!(error, WriteError::MemoryPressure(_)));
+        drop(writer);
+        let cleanup = cleanup_incomplete_cold_unit(&path, error).unwrap_err();
+        assert!(matches!(cleanup, WriteError::MemoryPressure(_)));
+        assert!(!path.exists());
     }
 }

@@ -74,6 +74,24 @@ now=$(date +%s%3N); cutoff=$((now - 3600000))
 ~/src/zip-copilot-api/archiver/target/release/archiver verify-integrity ~/archiver-run/cold_units/<session>.db
 ```
 
+## 运行时内存压力与 `--jobs`
+
+`--jobs` 现在是最大并行提示，不是实际固定并发。归档器每 250ms 最多采样一次：
+
+- `/proc/meminfo` 的 `MemAvailable/MemTotal`。
+- 当前 cgroup v2 的 `memory.current`、有限 `memory.max`/`memory.high` 和 `memory.events`。
+- 当前 cgroup 的 `memory.pressure`，缺失时退化到 `/proc/pressure/memory`。
+
+主机与 cgroup 的有效可用比例取较低值。默认 normal 使用 `--jobs` 上限并逐步启动；elevated 将新 session 并发减半，并清空可重建的 decoded/block cache；critical 停止派发新 session，writer/reader/merge/seal 在流式边界返回明确错误。此时删除四闸门尚未通过，源数据保持不变；失败 session 会列在汇总中，内存恢复后直接重跑同一命令或 `resume`。
+
+因此无需再按“单进程不得超过 4GB”操作，也不应只依据进程 RSS 判断压力。RSS/VmHWM 仍会输出，供观察缓存和数据形态，但实际决策考虑本机其它服务与容器限额。
+
+若运行中看到 `critical 内存压力`：
+
+1. 不要删除冷单元目录或手工改 ledger。
+2. 等待其它内存负载结束；必要时降低 `--jobs` 上限。
+3. 重跑原命令。已完成 session 由 ledger 跳过，`ArchivedNotDeleted` session 从校验/删除阶段继续，压力中止的未完成冷单元会被清理后重建。
+
 ## 其它子命令
 
 - `status --db <db>`:统计 session/entry/字节。

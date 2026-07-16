@@ -1,9 +1,9 @@
 //! 内存有界回归护栏（plan.md §5 TDD 步骤 6）：构造一个人工大 session
 //! （含大量重复内容的合成 message），跑 dedup + 写冷单元，用
 //! `/proc/self/status` 的 `VmHWM` 采样断言峰值内存不随合成数据总量线性
-//! 暴涨到「全量加载」的量级——不是精确验证 AC5 的 4GB 上限（那是对
-//! 真实大 session 的验收，见 `top3_sessions_compression_test.rs`），本测试
-//! 只做「分块策略确实生效」的回归护栏。
+//! 暴涨到「全量加载」的量级——不是精确验证 AC5 的运行时压力守卫（那是
+//! 对真实大 session 的完整路径验收），本测试只做「分块策略确实生效」
+//! 的趋势护栏。
 
 use std::path::Path;
 
@@ -99,13 +99,8 @@ fn writing_a_large_synthetic_session_keeps_peak_memory_bounded() {
     // 仍通过 `.into_iter()` 走流式接口，与生产路径（`db::hot::read_entry`
     // 逐条读取）保持同一套调用契约，避免测试和生产代码走不同的接口
     // 形状。
-    let handle = write_cold_unit(
-        &path,
-        "synthetic_session",
-        entries,
-        SourceTier::Hot,
-    )
-    .expect("write_cold_unit should succeed on synthetic large session");
+    let handle = write_cold_unit(&path, "synthetic_session", entries, SourceTier::Hot)
+        .expect("write_cold_unit should succeed on synthetic large session");
 
     let after_hwm = read_vm_hwm_kb();
 
@@ -162,13 +157,8 @@ fn read_cold_unit_entries_streams_and_matches_read_cold_unit_results() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streaming_read.db");
-    write_cold_unit(
-        &path,
-        "synthetic_session",
-        entries,
-        SourceTier::Hot,
-    )
-    .expect("write_cold_unit should succeed");
+    write_cold_unit(&path, "synthetic_session", entries, SourceTier::Hot)
+        .expect("write_cold_unit should succeed");
 
     // 一次性物化版本作为地面真值。
     let whole = read_cold_unit(&path).expect("read_cold_unit should succeed");

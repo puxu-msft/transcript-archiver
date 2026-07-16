@@ -43,21 +43,17 @@ use crate::db::seal_reader::{self, SealReadError};
 use crate::db::tier1::Tier1ReadError;
 use crate::delete::{self, DeleteError, MergedDeleteSources};
 use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceTier};
+use crate::memory_pressure::{MemoryPressureError, MemoryPressureGate, MemoryPressureMonitor};
 use crate::merge::{self, MergeError, MergeSources};
-use crate::memory_pressure::{
-    MemoryPressureError, MemoryPressureGate, MemoryPressureMonitor,
-};
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
 use crate::verify::{IntegrityError, IntegrityReport, VerifyError};
 
 /// **跨 session 并行编排的默认并发度**：`min(CPU 核数, 4)`。
 ///
-/// **为什么不是核数（如本机 16 核）**：单个 session 归档的内存峰值可达
-/// 数 GB（真实高度重叠 session 的 seal 解压列 + 去重表 + 分块缓冲实测
-/// 达 2.7GB+），本机历史上多次因并发内存占用触发 OOM——保守默认是硬
-/// 约束（用户明确要求"别搞崩"），不是性能调优的次要考量。`--jobs` 仍
-/// 可由调用方显式调整（大 session 多、内存紧张时应调低到 2-3；小
-/// session 居多、内存充裕时可以调到接近核数），但**默认值必须保守**。
+/// 默认值仍保守限制启动突发；它只是最大并行提示，不是静态内存策略。
+/// [`MemoryPressureGate`] 会在运行中组合 MemAvailable、cgroup 余量和 PSI：
+/// elevated 时减少新 session 并发，critical 时停止派发，已开始的 writer/
+/// reader 也会在流式边界检查并安全中止。
 pub fn default_parallel_jobs() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -208,10 +204,8 @@ pub enum Command {
         ledger_db: Option<PathBuf>,
         /// **跨 session 并行度**（多线程打满 CPU，紧急需求）。省略时
         /// 默认 `min(CPU 核数, 4)`（见 [`default_parallel_jobs`]）——
-        /// 保守默认是硬约束：单 session 归档内存峰值可达数 GB，本机有
-        /// 多次 OOM 史，`--jobs` 越高同时在跑的 session 越多、总内存
-        /// 占用越高。若本批次大 session 较多/内存紧张，应显式调低到
-        /// 2-3；若本机内存充裕、session 普遍较小，可以调到接近核数。
+        /// `--jobs` 是最大并行提示；运行时压力门会按 MemAvailable、
+        /// cgroup 余量和 PSI 自动降低实际并发，critical 时停止新派发。
         /// 传 `1` 等价于纯串行（但仍走并行编排路径的容错语义——单
         /// session 失败不中止整批，与传统串行 `archive` 行为的核心
         /// 区别，见 [`run_archive_parallel`] 文档）。
@@ -399,6 +393,16 @@ pub enum PipelineError {
         source: Box<VerifyError>,
     },
 
+    #[error(
+        "强制校验失败后清理本次冷单元也失败（session_id={session_id}；校验错误: {verify}；清理错误: {cleanup}）"
+    )]
+    VerifyCleanup {
+        session_id: String,
+        verify: Box<VerifyError>,
+        #[source]
+        cleanup: std::io::Error,
+    },
+
     #[error("批次删除维护失败: {0}")]
     DeleteBatchMaintenance(#[from] DeleteError),
 
@@ -413,6 +417,28 @@ pub enum PipelineError {
 
     #[error("内存压力守卫停止当前 session: {0}")]
     MemoryPressure(#[from] MemoryPressureError),
+}
+
+fn cleanup_after_verify_failure(
+    cold_path: &std::path::Path,
+    session_id: &str,
+    verify: VerifyError,
+) -> PipelineError {
+    match std::fs::remove_file(cold_path) {
+        Ok(()) => PipelineError::Verify {
+            session_id: session_id.to_string(),
+            source: Box::new(verify),
+        },
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => PipelineError::Verify {
+            session_id: session_id.to_string(),
+            source: Box::new(verify),
+        },
+        Err(cleanup) => PipelineError::VerifyCleanup {
+            session_id: session_id.to_string(),
+            verify: Box::new(verify),
+            cleanup,
+        },
+    }
 }
 
 /// `dry-run` 子命令的一次运行报告：按冷却谓词选出的每个 session 各一条
@@ -506,8 +532,7 @@ pub fn run_archive(
     let mut deleted_session_ids = Vec::new();
     let mut skipped_already_done_session_ids = Vec::new();
     let mut observability = Vec::new();
-    let pressure_monitor =
-        MemoryPressureMonitor::system(Config::default().memory_pressure);
+    let pressure_monitor = MemoryPressureMonitor::system(Config::default().memory_pressure);
 
     let target_state = if confirm {
         LedgerState::Deleted
@@ -565,7 +590,7 @@ pub fn run_archive(
             // 1445-entry 高度重叠会话（`top3_sessions_benchmark.rs` 单独
             // 测孤立路径时内存增量仅 ~278MB）在这条"先 collect 再传入"
             // 的集成路径上把 VmHWM 顶到 8GB+（AC5 端到端基准
-            // `ac5_e2e_benchmark.rs` 实测发现，超出 4GB 上限约 2 倍）——
+            // `ac5_e2e_benchmark.rs` 实测发现，达到 9.4GB 并触发 OOM）——
             // 这正是 plan.md §9 强调"只信孤立路径数字会漏掉集成开销
             // 回归"的活例子。修复：改用惰性 `Iterator`（`ids.into_iter()
             // .map(...)`），任意时刻只有"当前正在读取/处理的一个
@@ -597,9 +622,8 @@ pub fn run_archive(
 
             if !confirm {
                 crate::verify::verify_cold_unit_against_source(&cold_path, &read_conn, session_id)
-                    .map_err(|source| PipelineError::Verify {
-                        session_id: session_id.clone(),
-                        source: Box::new(source),
+                    .map_err(|source| {
+                        cleanup_after_verify_failure(&cold_path, session_id, source)
                     })?;
             }
 
@@ -746,17 +770,36 @@ fn archive_one_session_isolated(
         }
 
         let read_conn = connection::open_readonly(hot_db)?;
+        let entry_reader = HotEntryReader::new(&read_conn)?;
         let ids = list_entry_ids_for_session(&read_conn, session_id)?;
         let entry_count = ids.len();
+        let compressed_source_bytes: i64 = read_conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(e.blob_gz)), 0) + COALESCE((SELECT SUM(LENGTH(s.blob_gz)) FROM entry_stages s WHERE s.entry_id IN (SELECT id FROM entries_v2 WHERE session_id = ?1)), 0) FROM entries_v2 e WHERE e.session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
         let entries_iter = ids.into_iter().map(|id| {
-            crate::db::hot::read_entry(&read_conn, &id).unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
+            entry_reader
+                .read_entry(&id)
+                .unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
         });
 
-        let handle = write_cold_unit(&cold_path, session_id, entries_iter, SourceTier::Hot)
-            .map_err(|source| PipelineError::Write {
-                session_id: session_id.to_string(),
-                source,
-            })?;
+        let handle = write_cold_unit_with_source_bytes(
+            &cold_path,
+            session_id,
+            entries_iter,
+            SourceTier::Hot,
+            compressed_source_bytes.max(0) as u64,
+        )
+        .map_err(|source| PipelineError::Write {
+            session_id: session_id.to_string(),
+            source,
+        })?;
+
+        if !confirm {
+            crate::verify::verify_cold_unit_against_source(&cold_path, &read_conn, session_id)
+                .map_err(|source| cleanup_after_verify_failure(&cold_path, session_id, source))?;
+        }
 
         let elapsed = start.elapsed();
         let after_hwm = read_vm_hwm_kb();
@@ -774,7 +817,7 @@ fn archive_one_session_isolated(
             r.cold_unit_path = cold_path.display().to_string();
             r.cold_unit_bytes = handle.stats.cold_unit_bytes;
             r.source_bytes = handle.stats.source_bytes;
-            r.verify_passed = Some(true);
+            r.verify_passed = (!confirm).then_some(true);
             r.collisions = handle.stats.collisions;
             r.archived_at_ms = Some(now_unix_ms());
         })?;
@@ -793,6 +836,7 @@ fn archive_one_session_isolated(
 
     let mut deleted = false;
     if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
+        let delete_start = Instant::now();
         let write_conn = connection::open_readwrite_busy(hot_db)?;
         delete::delete_session(&write_conn, &cold_path, session_id, true).map_err(|source| {
             PipelineError::Delete {
@@ -801,8 +845,12 @@ fn archive_one_session_isolated(
             }
         })?;
         ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+            r.verify_passed = Some(true);
             r.deleted_at_ms = Some(now_unix_ms());
         })?;
+        if let Some(observation) = observability.as_mut() {
+            observation.delete_elapsed_ms = Some(delete_start.elapsed().as_millis());
+        }
         deleted = true;
     }
 
@@ -824,12 +872,10 @@ fn archive_one_session_isolated(
 /// [`run_archive`] 在容错语义上的核心差异（串行版仍保留"任一失败即
 /// 整批中止"的行为，供需要强一致性中止语义的调用方使用）。
 ///
-/// **内存约束（关键）**：`jobs` 应保守设置（默认见
-/// [`default_parallel_jobs`]，`min(核数, 4)`）——单 session 峰值内存可达
-/// 数 GB，`jobs` 越高，同时在跑的 session 数越多，总内存占用越高，本机
-/// 有多次 OOM 史，调用方必须自行按"当前批次里大 session 的数量/大小"
-/// 估算合适的并发度，本函数不做运行时内存探测（那需要动态调度，超出
-/// 本次并行化的范围，留给调用方按经验设置 `--jobs`）。
+/// **内存约束（关键）**：`jobs` 只是上限。共享 [`MemoryPressureGate`]
+/// 会在 elevated 压力下把新 session 并发减半，在 critical 压力下停止
+/// 派发并把未启动 session 作为可重跑失败返回；writer/reader/merge 还会
+/// 在各自流式边界复查，绝不依赖固定 GiB 进程上限。
 pub fn run_archive_parallel(
     hot_db: &std::path::Path,
     tier1_db: Option<&std::path::Path>,
@@ -838,6 +884,29 @@ pub fn run_archive_parallel(
     confirm: bool,
     ledger_db: &std::path::Path,
     jobs: usize,
+) -> Result<(ArchiveRunReport, Vec<SessionFailure>), PipelineError> {
+    run_archive_parallel_with_memory_config(
+        hot_db,
+        tier1_db,
+        cutoff_ms,
+        cold_unit_dir,
+        confirm,
+        ledger_db,
+        jobs,
+        Config::default().memory_pressure,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_archive_parallel_with_memory_config(
+    hot_db: &std::path::Path,
+    tier1_db: Option<&std::path::Path>,
+    cutoff_ms: i64,
+    cold_unit_dir: &std::path::Path,
+    confirm: bool,
+    ledger_db: &std::path::Path,
+    jobs: usize,
+    memory_config: crate::memory_pressure::MemoryPressureConfig,
 ) -> Result<(ArchiveRunReport, Vec<SessionFailure>), PipelineError> {
     std::fs::create_dir_all(cold_unit_dir)?;
     // ledger 文件必须先存在（建表），worker 线程才能安全地各自
@@ -854,6 +923,7 @@ pub fn run_archive_parallel(
         .num_threads(jobs.max(1))
         .build()
         .map_err(PipelineError::ThreadPool)?;
+    let pressure_gate = MemoryPressureGate::system(jobs.max(1), memory_config);
 
     let archived_session_ids = Mutex::new(Vec::new());
     let deleted_session_ids = Mutex::new(Vec::new());
@@ -867,6 +937,16 @@ pub fn run_archive_parallel(
             .selected_session_ids
             .par_iter()
             .for_each(|session_id| {
+                let _pressure_permit = match pressure_gate.acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        failures.lock().unwrap().push(SessionFailure {
+                            session_id: session_id.clone(),
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                };
                 match archive_one_session_isolated(
                     hot_db,
                     session_id,
@@ -884,7 +964,10 @@ pub fn run_archive_parallel(
                         deleted,
                         observability: obs,
                     }) => {
-                        archived_session_ids.lock().unwrap().push(session_id.clone());
+                        archived_session_ids
+                            .lock()
+                            .unwrap()
+                            .push(session_id.clone());
                         if deleted {
                             deleted_session_ids.lock().unwrap().push(session_id.clone());
                         }
@@ -919,7 +1002,6 @@ fn now_unix_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
-
 
 /// `ledger-status` 子命令：列出全部 ledger 记录（按 session_id 排序）。
 pub fn run_ledger_status(ledger_db: &std::path::Path) -> Result<Vec<LedgerRecord>, PipelineError> {
@@ -1002,6 +1084,16 @@ pub enum LegacyArchiveError {
         source: Box<VerifyError>,
     },
 
+    #[error(
+        "多源校验失败后清理本次冷单元也失败（session_id={session_id}；校验错误: {verify}；清理错误: {cleanup}）"
+    )]
+    VerifyCleanup {
+        session_id: String,
+        verify: Box<VerifyError>,
+        #[source]
+        cleanup: std::io::Error,
+    },
+
     #[error("跨层删除失败（session_id={session_id}）: {source}")]
     Delete {
         session_id: String,
@@ -1014,6 +1106,30 @@ pub enum LegacyArchiveError {
 
     #[error("内存压力守卫停止当前 legacy session: {0}")]
     MemoryPressure(#[from] MemoryPressureError),
+}
+
+fn cleanup_after_legacy_verify_failure(
+    cold_path: &std::path::Path,
+    session_id: &str,
+    verify: VerifyError,
+) -> LegacyArchiveError {
+    match std::fs::remove_file(cold_path) {
+        Ok(()) => LegacyArchiveError::Verify {
+            session_id: session_id.to_string(),
+            source: Box::new(verify),
+        },
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {
+            LegacyArchiveError::Verify {
+                session_id: session_id.to_string(),
+                source: Box::new(verify),
+            }
+        }
+        Err(cleanup) => LegacyArchiveError::VerifyCleanup {
+            session_id: session_id.to_string(),
+            verify: Box::new(verify),
+            cleanup,
+        },
+    }
 }
 
 /// 一个 legacy/split session 吸收的可观测报告。
@@ -1172,8 +1288,7 @@ pub fn run_archive_legacy(
     let mut processed_session_ids = Vec::new();
     let mut skipped_already_done_session_ids = Vec::new();
     let mut session_reports = Vec::new();
-    let pressure_monitor =
-        MemoryPressureMonitor::system(Config::default().memory_pressure);
+    let pressure_monitor = MemoryPressureMonitor::system(Config::default().memory_pressure);
 
     for session_id in &worklist {
         pressure_monitor.ensure_not_critical()?;
@@ -1328,9 +1443,8 @@ pub fn run_archive_legacy(
                     &verify_sources,
                     session_id,
                 )
-                .map_err(|source| LegacyArchiveError::Verify {
-                    session_id: session_id.clone(),
-                    source: Box::new(source),
+                .map_err(|source| {
+                    cleanup_after_legacy_verify_failure(&cold_path, session_id, source)
                 })?;
             }
 
@@ -1535,45 +1649,48 @@ fn archive_legacy_one_session_isolated(
             tier1: tier1_source,
             tier2_seal_files: confirmed_seal_files.clone(),
         };
-        let (merged, stats) = merge::collect_session_entries(session_id, &merge_sources)
-            .map_err(|source| LegacyArchiveError::Merge {
-                session_id: session_id.to_string(),
-                source,
+        let (merged, stats) =
+            merge::collect_session_entries(session_id, &merge_sources).map_err(|source| {
+                LegacyArchiveError::Merge {
+                    session_id: session_id.to_string(),
+                    source,
+                }
             })?;
         hot_count = stats.hot_count;
         tier1_count = stats.tier1_count;
         tier2_count = stats.tier2_count;
         cross_tier_duplicate_count = stats.cross_tier_duplicate_count;
 
-        let handle = write_cold_unit(&cold_path, session_id, merged, SourceTier::Merged)
-            .map_err(|source| LegacyArchiveError::Write {
+        let handle = write_cold_unit(&cold_path, session_id, merged, SourceTier::Merged).map_err(
+            |source| LegacyArchiveError::Write {
                 session_id: session_id.to_string(),
                 source,
-            })?;
+            },
+        )?;
         compression_ratio = handle.stats.compression_ratio();
         collisions = handle.stats.collisions;
 
-        let verify_sources = crate::verify::VerifySources {
-            hot: hot_source,
-            tier1: tier1_source,
-            tier2_seal_files: confirmed_seal_files.clone(),
-        };
-        let verify_report = crate::verify::verify_cold_unit_against_sources(
-            &cold_path,
-            &verify_sources,
-            session_id,
-        )
-        .map_err(|source| LegacyArchiveError::Verify {
-            session_id: session_id.to_string(),
-            source: Box::new(source),
-        })?;
-        let _ = verify_report;
+        if !confirm {
+            let verify_sources = crate::verify::VerifySources {
+                hot: hot_source,
+                tier1: tier1_source,
+                tier2_seal_files: confirmed_seal_files.clone(),
+            };
+            crate::verify::verify_cold_unit_against_sources(
+                &cold_path,
+                &verify_sources,
+                session_id,
+            )
+            .map_err(|source| {
+                cleanup_after_legacy_verify_failure(&cold_path, session_id, source)
+            })?;
+        }
 
         ledger.transition_to(session_id, LedgerState::ArchivedNotDeleted, |r| {
             r.cold_unit_path = cold_path.display().to_string();
             r.cold_unit_bytes = handle.stats.cold_unit_bytes;
             r.source_bytes = handle.stats.source_bytes;
-            r.verify_passed = Some(true);
+            r.verify_passed = (!confirm).then_some(true);
             r.collisions = handle.stats.collisions;
             r.archived_at_ms = Some(now_unix_ms());
         })?;
@@ -1586,12 +1703,12 @@ fn archive_legacy_one_session_isolated(
         } else {
             None
         };
-        let tier1_write_conn = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows
-        {
-            Some(connection::open_readwrite_busy(tier1_db)?)
-        } else {
-            None
-        };
+        let tier1_write_conn =
+            if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
+                Some(connection::open_readwrite_busy(tier1_db)?)
+            } else {
+                None
+            };
 
         let delete_sources = MergedDeleteSources {
             hot: hot_write_conn.as_ref(),
@@ -1604,6 +1721,7 @@ fn archive_legacy_one_session_isolated(
                 source: Box::new(source),
             })?;
         ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+            r.verify_passed = Some(true);
             r.deleted_at_ms = Some(now_unix_ms());
         })?;
         deleted = true;
@@ -1639,6 +1757,29 @@ pub fn run_archive_legacy_parallel(
     confirm: bool,
     jobs: usize,
 ) -> Result<(ArchiveLegacyRunReport, Vec<SessionFailure>), LegacyArchiveError> {
+    run_archive_legacy_parallel_with_memory_config(
+        hot_db,
+        tier1_db,
+        tier2_dir,
+        cold_unit_dir,
+        ledger_db,
+        confirm,
+        jobs,
+        Config::default().memory_pressure,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_archive_legacy_parallel_with_memory_config(
+    hot_db: &std::path::Path,
+    tier1_db: &std::path::Path,
+    tier2_dir: &std::path::Path,
+    cold_unit_dir: &std::path::Path,
+    ledger_db: &std::path::Path,
+    confirm: bool,
+    jobs: usize,
+    memory_config: crate::memory_pressure::MemoryPressureConfig,
+) -> Result<(ArchiveLegacyRunReport, Vec<SessionFailure>), LegacyArchiveError> {
     std::fs::create_dir_all(cold_unit_dir)?;
     let _ = LedgerStore::open(ledger_db)?; // 提前串行建表，避免并发 DDL 竞争。
 
@@ -1665,6 +1806,7 @@ pub fn run_archive_legacy_parallel(
         .num_threads(jobs.max(1))
         .build()
         .map_err(LegacyArchiveError::ThreadPool)?;
+    let pressure_gate = MemoryPressureGate::system(jobs.max(1), memory_config);
 
     let processed_session_ids = Mutex::new(Vec::new());
     let skipped_already_done_session_ids = Mutex::new(Vec::new());
@@ -1674,6 +1816,16 @@ pub fn run_archive_legacy_parallel(
     pool.install(|| {
         use rayon::prelude::*;
         worklist.par_iter().for_each(|session_id| {
+            let _pressure_permit = match pressure_gate.acquire() {
+                Ok(permit) => permit,
+                Err(error) => {
+                    failures.lock().unwrap().push(SessionFailure {
+                        session_id: session_id.clone(),
+                        error: error.to_string(),
+                    });
+                    return;
+                }
+            };
             match archive_legacy_one_session_isolated(
                 hot_db,
                 tier1_db,
@@ -1690,7 +1842,10 @@ pub fn run_archive_legacy_parallel(
                         .push(session_id.clone());
                 }
                 Ok((report, false)) => {
-                    processed_session_ids.lock().unwrap().push(session_id.clone());
+                    processed_session_ids
+                        .lock()
+                        .unwrap()
+                        .push(session_id.clone());
                     session_reports.lock().unwrap().push(report);
                 }
                 Err(err) => {

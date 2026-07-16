@@ -50,6 +50,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::memory_pressure::{MemoryPressureConfig, MemoryPressureError, MemoryPressureMonitor};
 use crate::model::{Entry, StagePayload};
 
 /// seal 读适配层相关的错误。
@@ -60,6 +61,9 @@ pub enum SealReadError {
 
     #[error("既非 v1（sealed_chunk）也非 v2（sealed_column）格式：{path}")]
     UnrecognizedFormat { path: String },
+
+    #[error("内存压力守卫中止 seal 读取: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
 
     #[error("sealed_meta 缺少 'meta' 键或内容不是合法 JSON（path={path}）: {source}")]
     MetaParse {
@@ -516,8 +520,10 @@ fn read_all_v2_entries_json(conn: &Connection, path: &str) -> Result<Vec<Value>,
     let meta = read_sealed_meta(conn, path)?;
     let has_idx_col = sealed_column_has_idx_column(conn)?;
     let mut out: Vec<Map<String, Value>> = (0..meta.count).map(|_| Map::new()).collect();
+    let pressure_monitor = MemoryPressureMonitor::system(MemoryPressureConfig::default());
 
     for column_key in &meta.columns {
+        pressure_monitor.ensure_not_critical()?;
         let path_arr = parse_column_key(column_key);
         if path_arr.is_empty() {
             continue;

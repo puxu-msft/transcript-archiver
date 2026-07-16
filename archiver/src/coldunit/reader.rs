@@ -24,7 +24,11 @@ use crate::coldunit::blocks::BlockLocator;
 use crate::coldunit::codec::{BlockCodecError, decompress_block};
 use crate::coldunit::format::{self, FormatError};
 use crate::coldunit::manifest_model::EntryManifest;
+use crate::memory_pressure::{
+    MemoryPressureConfig, MemoryPressureError, MemoryPressureLevel, MemoryPressureMonitor,
+};
 use crate::model::message::rebuild_from_skeleton;
+use crate::model::{Entry, StagePayload};
 use crate::normalize::{ApplyOverlayError, apply_overlay};
 use crate::sse::{SseEventColumnar, rebuild_sse_events};
 
@@ -64,6 +68,9 @@ pub enum ReadError {
 
     #[error("unit msgpack 解码失败: {0}")]
     UnitDecode(#[source] rmp_serde::decode::Error),
+
+    #[error("内存压力守卫中止冷单元读取: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
 }
 
 /// 重建出的一个 stage payload。
@@ -98,6 +105,56 @@ pub struct AssembledEntry {
 pub struct AssembledSession {
     pub session_id: String,
     pub entries: Vec<AssembledEntry>,
+}
+
+impl From<AssembledStage> for StagePayload {
+    /// `AssembledStage → StagePayload`：字段一一对应（`stage`/
+    /// `attempt_index`/`payload`），无损（§12 merge-archive 需要把
+    /// 冷单元读回的 `AssembledEntry` 转回可再次喂给
+    /// `coldunit::writer::write_cold_unit` 的 [`Entry`]）。
+    fn from(stage: AssembledStage) -> Self {
+        StagePayload {
+            stage: stage.stage,
+            attempt_index: stage.attempt_index,
+            payload: stage.payload,
+        }
+    }
+}
+
+impl From<AssembledEntry> for Entry {
+    /// `AssembledEntry → Entry`：往返无损转换（供 §12 merge-archive
+    /// 增量合并——把 `read_cold_unit_entries` 流式读出的 `AssembledEntry`
+    /// 转回 `Entry`，再喂给 `write_cold_unit` 写入 dest 冷单元）。
+    ///
+    /// **字段对齐**（`AssembledEntry` vs `Entry`，逐一核对无字段丢失）：
+    /// - `entry_id` → `id`：直接搬运。
+    /// - `session_id` → `session_id`：直接搬运。
+    /// - `scalars` → `scalars`：直接搬运（`Entry.scalars` 本就是
+    ///   `AssembledEntry.scalars` 写入时的原始来源，见
+    ///   `coldunit::writer::SessionWriter::write_entry` 的
+    ///   `UnitKind::Scalars` 持久化）。
+    /// - `head_payload` → `head_payload`：直接搬运。
+    /// - `stages: Vec<AssembledStage>` → `stages: Vec<StagePayload>`：
+    ///   逐条 `.into()`（见上方 `From<AssembledStage> for StagePayload`），
+    ///   两者字段集合完全一致（`stage`/`attempt_index`/`payload`），无
+    ///   信息丢失。
+    /// - `aux` → `aux`：两者都是 `Vec<crate::model::AuxFacet>`，直接
+    ///   搬运（无需转换）。
+    ///
+    /// 结论：`AssembledEntry` 与 `Entry` 的字段集合完全对齐，
+    /// 本转换是**无损往返**——`tests::assembled_entry_to_entry_roundtrip_is_lossless`
+    /// 覆盖 `Entry → write_cold_unit → read_cold_unit_entries →
+    /// AssembledEntry → (本转换) → Entry` 全链路，断言 canonical 相等。
+    fn from(assembled: AssembledEntry) -> Self {
+        Entry {
+            id: assembled.entry_id,
+            session_id: assembled.session_id,
+            scalars: assembled.scalars,
+            head_payload: assembled.head_payload,
+            stages: assembled.stages.into_iter().map(StagePayload::from).collect(),
+            aux: assembled.aux,
+        }
+    }
 }
 
 /// 惰性解压 block 的容量有界缓存：`block_id -> 解压后字节`，FIFO 淘汰
@@ -156,6 +213,11 @@ impl BoundedBlockCache {
         }
         Ok(self.entries.get(&block_id).unwrap())
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
 }
 
 /// 惰性解压缓存集合：`object_block`/`manifest_block`/`sse_block` 各自
@@ -187,6 +249,14 @@ impl BlockCaches {
             decoded_object_hits: 0,
             decoded_object_misses: 0,
         }
+    }
+
+    fn relieve_memory_pressure(&mut self) {
+        self.object_blocks.clear();
+        self.manifest_blocks.clear();
+        self.sse_blocks.clear();
+        self.decoded_objects.clear();
+        self.decoded_object_raw_bytes = 0;
     }
 }
 
@@ -239,6 +309,7 @@ pub struct ColdUnitEntryReader {
     manifest_locators: HashMap<String, BlockLocator>,
     sse_locators: HashMap<String, HashMap<(String, i64), BlockLocator>>,
     sse_type_names: HashMap<i64, String>,
+    pressure_monitor: MemoryPressureMonitor,
 }
 
 impl ColdUnitEntryReader {
@@ -335,6 +406,7 @@ impl ColdUnitEntryReader {
             manifest_locators,
             sse_locators,
             sse_type_names,
+            pressure_monitor: MemoryPressureMonitor::system(MemoryPressureConfig::default()),
         })
     }
 
@@ -424,6 +496,14 @@ impl Iterator for ColdUnitEntryReader {
     type Item = Result<AssembledEntry, ReadError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        match self.pressure_monitor.ensure_not_critical() {
+            Ok(MemoryPressureLevel::Elevated | MemoryPressureLevel::Unknown) => {
+                self.caches.relieve_memory_pressure();
+            }
+            Ok(MemoryPressureLevel::Normal) => {}
+            Ok(MemoryPressureLevel::Critical) => unreachable!("critical 必须返回错误"),
+            Err(error) => return Some(Err(ReadError::MemoryPressure(error))),
+        }
         let (entry_id, session_id) = self.entry_rows.next()?;
         Some(self.read_one(entry_id, session_id))
     }
@@ -650,6 +730,68 @@ mod tests {
     use crate::model::Entry;
     use serde_json::json;
 
+    /// **§12 merge-archive TDD 步骤 1**：`AssembledEntry → Entry` 转换
+    /// 往返无损——构造一个含 scalars/多 stage/aux/sse 的 `Entry`，写冷
+    /// 单元、读回 `AssembledEntry`、转回 `Entry`，与源 `Entry` 做
+    /// canonical 比较（`entries_canonical_eq` 期望的语义比较，而非
+    /// `PartialEq` 派生的严格字段序比较，因为 stage/aux 顺序本身不是
+    /// 语义——见 `verify::entries_canonical_eq` 文档）。
+    #[test]
+    fn assembled_entry_to_entry_roundtrip_is_lossless() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db");
+        let mut scalars = serde_json::Map::new();
+        scalars.insert("started_at".to_string(), json!(1000));
+        scalars.insert("input_tokens".to_string(), json!(42));
+        scalars.insert("stop_reason".to_string(), json!("end_turn"));
+        let entry = Entry {
+            id: "e1".to_string(),
+            session_id: Some("s1".to_string()),
+            scalars,
+            head_payload: json!({"messages": [{"role": "user", "content": "hello"}]}),
+            stages: vec![crate::model::StagePayload {
+                stage: "client_request".to_string(),
+                attempt_index: 0,
+                payload: json!({
+                    "messages": [{"role": "assistant", "content": "hi"}],
+                    "sseEvents": [{"offsetMs": 1, "type": "message", "raw": "a sufficiently long raw event"}]
+                }),
+            }],
+            aux: vec![crate::model::AuxFacet {
+                source: "req-headers".to_string(),
+                text: "{\"x\":1}".to_string(),
+            }],
+        };
+
+        let _handle = write_cold_unit(&path, "s1", [entry.clone()], SourceTier::Hot).unwrap();
+        let mut reader = ColdUnitEntryReader::open(&path).unwrap();
+        let assembled = reader.next().unwrap().unwrap();
+        let roundtripped: Entry = assembled.into();
+
+        assert!(
+            crate::verify::entries_canonical_eq(
+                &entry,
+                &crate::coldunit::reader::AssembledEntry {
+                    entry_id: roundtripped.id.clone(),
+                    session_id: roundtripped.session_id.clone(),
+                    scalars: roundtripped.scalars.clone(),
+                    head_payload: roundtripped.head_payload.clone(),
+                    stages: roundtripped
+                        .stages
+                        .iter()
+                        .map(|s| AssembledStage {
+                            stage: s.stage.clone(),
+                            attempt_index: s.attempt_index,
+                            payload: s.payload.clone(),
+                        })
+                        .collect(),
+                    aux: roundtripped.aux.clone(),
+                }
+            ),
+            "AssembledEntry -> Entry 转换应无损往返"
+        );
+    }
+
     #[test]
     fn entry_reader_preloads_all_locator_tables_and_sse_dictionary() {
         let dir = tempfile::tempdir().unwrap();
@@ -736,5 +878,39 @@ mod tests {
             reader.caches.decoded_object_misses <= misses_after_first + 1,
             "第二个高度重复 entry 不应重新解码全部对象"
         );
+    }
+
+    #[test]
+    fn entry_reader_stops_at_next_boundary_when_pressure_becomes_critical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db");
+        let make_entry = |id: &str| Entry {
+            id: id.to_string(),
+            session_id: Some("s1".to_string()),
+            scalars: serde_json::Map::new(),
+            head_payload: json!({"messages": [{"role": "user", "content": id}]}),
+            stages: Vec::new(),
+            aux: Vec::new(),
+        };
+        write_cold_unit(
+            &path,
+            "s1",
+            [make_entry("e1"), make_entry("e2")],
+            SourceTier::Hot,
+        )
+        .unwrap();
+
+        let mut reader = ColdUnitEntryReader::open(&path).unwrap();
+        reader.next().unwrap().unwrap();
+        reader.pressure_monitor = MemoryPressureMonitor::system(MemoryPressureConfig {
+            critical_available_ratio: 1.0,
+            critical_psi_some_avg10: f64::INFINITY,
+            critical_psi_full_avg10: f64::INFINITY,
+            ..MemoryPressureConfig::default()
+        });
+        assert!(matches!(
+            reader.next().unwrap(),
+            Err(ReadError::MemoryPressure(_))
+        ));
     }
 }

@@ -6,8 +6,9 @@
 
 use std::path::Path;
 
-use archiver::cli::{run_archive, run_archive_parallel};
+use archiver::cli::{run_archive, run_archive_parallel, run_archive_parallel_with_memory_config};
 use archiver::ledger::{LedgerState, LedgerStore};
+use archiver::memory_pressure::MemoryPressureConfig;
 use rusqlite::Connection;
 
 fn make_multi_session_db(
@@ -51,9 +52,15 @@ fn parallel_run_matches_serial_run_for_multi_session_fixture() {
     let hot_db_serial = make_multi_session_db(dir_serial.path(), 8, 3);
     let cold_unit_dir_serial = dir_serial.path().join("cold");
     let ledger_db_serial = dir_serial.path().join("ledger.db");
-    let serial_report =
-        run_archive(&hot_db_serial, None, 5000, &cold_unit_dir_serial, false, &ledger_db_serial)
-            .unwrap();
+    let serial_report = run_archive(
+        &hot_db_serial,
+        None,
+        5000,
+        &cold_unit_dir_serial,
+        false,
+        &ledger_db_serial,
+    )
+    .unwrap();
 
     // 并行跑一遍（jobs=4），应产生等价结果（session 集合相同、每个
     // session 的冷单元内容与不串号）。
@@ -72,18 +79,28 @@ fn parallel_run_matches_serial_run_for_multi_session_fixture() {
     )
     .unwrap();
 
-    assert!(failures.is_empty(), "健康 fixture 不应产生任何失败: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "健康 fixture 不应产生任何失败: {failures:?}"
+    );
 
     let mut serial_ids = serial_report.archived_session_ids.clone();
     let mut parallel_ids = parallel_report.archived_session_ids.clone();
     serial_ids.sort();
     parallel_ids.sort();
-    assert_eq!(serial_ids, parallel_ids, "并行与串行应产出相同的 session 集合");
+    assert_eq!(
+        serial_ids, parallel_ids,
+        "并行与串行应产出相同的 session 集合"
+    );
 
     for session_id in &parallel_report.archived_session_ids {
         let cold_path = cold_unit_dir_parallel.join(format!("{session_id}.db"));
         let assembled = archiver::coldunit::reader::read_cold_unit(&cold_path).unwrap();
-        assert_eq!(assembled.entries.len(), 3, "session {session_id} 应恰好 3 个 entry");
+        assert_eq!(
+            assembled.entries.len(),
+            3,
+            "session {session_id} 应恰好 3 个 entry"
+        );
         for e in &assembled.entries {
             assert!(
                 e.entry_id.starts_with(session_id.as_str()),
@@ -111,7 +128,11 @@ fn parallel_run_reaches_deleted_state_and_ledger_is_consistent() {
     // 线程安全的证据：若有竞争丢失写入，这里的计数会不足 6）。
     let ledger = LedgerStore::open(&ledger_db).unwrap();
     let records = ledger.list_all().unwrap();
-    assert_eq!(records.len(), 6, "ledger 应含全部 6 个 session 的记录（无并发写丢失）");
+    assert_eq!(
+        records.len(),
+        6,
+        "ledger 应含全部 6 个 session 的记录（无并发写丢失）"
+    );
     for record in &records {
         assert_eq!(record.state, LedgerState::Deleted);
     }
@@ -185,4 +206,45 @@ fn parallel_run_is_idempotent_when_rerun_after_partial_completion() {
     assert!(failures2.is_empty());
     assert!(second.archived_session_ids.is_empty());
     assert_eq!(second.skipped_already_done_session_ids.len(), 4);
+}
+
+#[test]
+fn critical_memory_pressure_defers_all_sessions_without_writing_or_deleting_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot_db = make_multi_session_db(dir.path(), 3, 2);
+    let cold_unit_dir = dir.path().join("cold");
+    let ledger_db = dir.path().join("ledger.db");
+    let pressure_config = MemoryPressureConfig {
+        critical_available_ratio: 1.0,
+        critical_psi_some_avg10: f64::INFINITY,
+        critical_psi_full_avg10: f64::INFINITY,
+        ..MemoryPressureConfig::default()
+    };
+
+    let (report, failures) = run_archive_parallel_with_memory_config(
+        &hot_db,
+        None,
+        5000,
+        &cold_unit_dir,
+        true,
+        &ledger_db,
+        4,
+        pressure_config,
+    )
+    .unwrap();
+
+    assert!(report.archived_session_ids.is_empty());
+    assert!(report.deleted_session_ids.is_empty());
+    assert_eq!(failures.len(), 3);
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.error.contains("critical"))
+    );
+    assert_eq!(std::fs::read_dir(&cold_unit_dir).unwrap().count(), 0);
+    let conn = Connection::open(&hot_db).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM entries_v2", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 6, "critical 压力下源 entry 必须原样保留");
 }

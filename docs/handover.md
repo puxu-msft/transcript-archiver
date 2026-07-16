@@ -645,7 +645,7 @@ Rust 侧优先复用：
 | V2/V3 semantic mismatch | 0 |
 | hash collision 错误合并 | 0 |
 | 单 session seal | 不超过 5 分钟 |
-| Seal RSS | 不超过 4 GB，目标低于 512 MB |
+| Seal 内存压力 | 不设跨机器固定 RSS 上限；必须探测主机/cgroup 可用比例与 memory PSI，elevated 降载并释放缓存，critical 在删源前安全中止；RSS 作为观测指标，当前 top-3 约 483 MB |
 | 在线请求 p95 回归 | 不超过冻结基线的 5% |
 | finalize transaction p95 | 通过真实流量基线确定，且不得随 session 总历史线性增长 |
 | HOT hard byte budget | 不得被无声突破；必须告警并执行显式 policy |
