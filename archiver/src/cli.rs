@@ -6,8 +6,15 @@
 //! dry-run 语义，必须显式传 `--confirm` 才会真正删源——CLI 层面的
 //! 「显式确认」闸门与 `delete::delete_session` 的 `confirmed` 参数一一
 //! 对应，不在 CLI 层引入任何能绕过它的捷径）。
+//!
+//! Phase 5 E 块：`archive` 接入 [`crate::ledger::LedgerStore`]（每一步
+//! 先查 ledger 状态，已完成则跳过，实现幂等重入），新增 `ledger-status`/
+//! `resume` 两个子命令（列出 ledger 状态 / 推进卡在中间态的 session），
+//! 每个 session 归档完成后打印可观测报告（压缩比/去重率/碰撞数/耗时/
+//! 内存峰值，NFR5）。
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
@@ -17,9 +24,57 @@ use crate::coldunit::writer::write_cold_unit;
 use crate::db::connection::{self, ConnectionError};
 use crate::db::hot::{HotReadError, list_entry_ids_for_session, read_entry};
 use crate::delete::{self, DeleteError};
-use crate::ledger::SourceTier;
+use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceTier};
 use crate::model::Entry;
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
+
+/// 读取当前进程的峰值常驻内存（`VmHWM`，单位 KB）。Linux-only，零依赖
+/// （与 `tests/blocks_bounded_memory_test.rs`/`tests/top3_sessions_
+/// benchmark.rs` 同款实现，供 NFR5 可观测报告的「内存峰值」字段使用）。
+/// 非 Linux 平台或读取失败返回 `None`（不是错误——可观测性的一个采样
+/// 项缺失不应该让整个归档流程失败）。
+fn read_vm_hwm_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// 一个 session 归档的可观测报告（NFR5：压缩比/去重率/碰撞数/耗时/内存
+/// 峰值）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionObservability {
+    pub session_id: String,
+    pub compression_ratio: Option<f64>,
+    /// 去重率 = 1 - unique_object_count / entry_count（entry_count 为 0
+    /// 时为 `None`，避免除零；这是一个粗粒度指标，不区分对象类型，
+    /// 精确的去重收益量化见 Phase 2 的「剥离前后唯一对象数」对照）。
+    pub dedup_rate: Option<f64>,
+    pub unique_object_count: usize,
+    pub collisions: u64,
+    pub elapsed_ms: u128,
+    pub vm_hwm_delta_kb: Option<u64>,
+}
+
+impl std::fmt::Display for SessionObservability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session={} 压缩比={} 去重率={} 唯一对象数={} 碰撞数={} 耗时={}ms 内存峰值增量={}",
+            self.session_id,
+            self.compression_ratio.map(|r| format!("{r:.2}x")).unwrap_or_else(|| "n/a".to_string()),
+            self.dedup_rate.map(|r| format!("{:.1}%", r * 100.0)).unwrap_or_else(|| "n/a".to_string()),
+            self.unique_object_count,
+            self.collisions,
+            self.elapsed_ms,
+            self.vm_hwm_delta_kb.map(|kb| format!("{}KB", kb)).unwrap_or_else(|| "n/a".to_string()),
+        )
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "archiver", about = "copilot-api history.db 归档压缩器")]
@@ -71,6 +126,32 @@ pub enum Command {
         /// 省略则只写冷单元 + 校验，不删源——这是 CLI 层面的默认安全
         /// 行为，与 `delete::delete_session` 的 `confirmed` 参数直接
         /// 对应，没有任何绕过通道。
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+        /// ledger sqlite 文件路径（NFR6 幂等/可恢复的持久化状态机）。
+        /// 省略则使用 `<cold_unit_dir>/archiver-ledger.db`。
+        #[arg(long)]
+        ledger_db: Option<PathBuf>,
+    },
+
+    /// 列出 ledger 记录的当前状态（按 session_id 排序），供审计/排查。
+    LedgerStatus {
+        #[arg(long)]
+        ledger_db: PathBuf,
+    },
+
+    /// 推进卡在中间态（`Archiving`/`ArchivedNotDeleted`）的 session：
+    /// 重新对着 HOT/TIER-1 源跑一遍归档流程，ledger 已完成的步骤会被
+    /// 跳过（幂等重入，NFR6）。
+    Resume {
+        #[arg(long)]
+        hot_db: PathBuf,
+        #[arg(long)]
+        tier1_db: Option<PathBuf>,
+        #[arg(long)]
+        cold_unit_dir: PathBuf,
+        #[arg(long)]
+        ledger_db: PathBuf,
         #[arg(long, default_value_t = false)]
         confirm: bool,
     },
@@ -179,6 +260,9 @@ pub enum PipelineError {
 
     #[error("创建冷单元输出目录失败: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
 }
 
 /// `dry-run` 子命令的一次运行报告：按冷却谓词选出的每个 session 各一条
@@ -217,11 +301,17 @@ pub fn run_dry_run(
 }
 
 /// `archive` 子命令的一次运行报告。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ArchiveRunReport {
     pub archived_session_ids: Vec<String>,
     pub deleted_session_ids: Vec<String>,
+    /// 因 ledger 已记录为"已完成到或超过目标状态"而跳过实际工作的
+    /// session（NFR6 幂等重入的可观测证据：重跑同一批 session 时，
+    /// 已完成的部分应出现在这里而不是重新写/重新删）。
+    pub skipped_already_done_session_ids: Vec<String>,
     pub excluded_split_session_ids: Vec<String>,
+    /// 每个实际执行了归档写入的 session 的可观测报告（NFR5）。
+    pub observability: Vec<SessionObservability>,
 }
 
 /// 执行 `archive` 子命令：选出候选 session，逐个写冷单元；若 `confirm`
@@ -229,18 +319,30 @@ pub struct ArchiveRunReport {
 ///
 /// **不做跨 session 的部分失败容忍**：任一 session 写入/删除失败会立即
 /// 以 `Err` 中止整个批次（不吞掉、不继续处理下一个 session 后再汇总报
-/// 错）——归档器是离线批处理工具，调用方应根据错误信息处理后重跑（NFR6
-/// 幂等/可恢复：Phase 5 的 ledger 会记录哪些 session 已完成，让重跑天然
-/// 跳过已处理的部分；本 Phase 尚无 ledger 持久化，调用方需自行追踪进度，
-/// 已在 kick-off 报告里注明）。
+/// 错）——归档器是离线批处理工具，调用方应根据错误信息处理后重跑。
+///
+/// **Phase 5 E 块（幂等重入，NFR6）**：`ledger_db` 指向持久化的
+/// [`crate::ledger::LedgerStore`]。对每个 selected session：
+/// - 若 ledger 已记录该 session 达到 `Deleted`（或 `confirm=false` 时
+///   达到 `ArchivedNotDeleted`）——本次运行的目标状态已经完成，跳过实际
+///   工作（不重新写冷单元、不重新走校验/删除），计入
+///   `skipped_already_done_session_ids`。
+/// - 否则：写冷单元（`Archiving` → 落盘后 `transition_to
+///   ArchivedNotDeleted`），若 `confirm` 则继续删源
+///   （`transition_to Deleted`）。
+/// - 每步转移前先用 [`LedgerRecord::new_archiving`]/`upsert` 确保记录
+///   存在（若 ledger 里还没有这个 session 的记录，先插入一条
+///   `Archiving` 状态的记录）。
 pub fn run_archive(
     hot_db: &std::path::Path,
     tier1_db: Option<&std::path::Path>,
     cutoff_ms: i64,
     cold_unit_dir: &std::path::Path,
     confirm: bool,
+    ledger_db: &std::path::Path,
 ) -> Result<ArchiveRunReport, PipelineError> {
     std::fs::create_dir_all(cold_unit_dir)?;
+    let ledger = LedgerStore::open(ledger_db)?;
 
     let selection =
         session_select::select_cold_sessions(hot_db, tier1_db, &SessionSelectConfig { cutoff_ms })?;
@@ -248,34 +350,102 @@ pub fn run_archive(
     let read_conn = connection::open_readonly(hot_db)?;
     let mut archived_session_ids = Vec::new();
     let mut deleted_session_ids = Vec::new();
+    let mut skipped_already_done_session_ids = Vec::new();
+    let mut observability = Vec::new();
+
+    let target_state = if confirm {
+        LedgerState::Deleted
+    } else {
+        LedgerState::ArchivedNotDeleted
+    };
 
     for session_id in &selection.selected_session_ids {
-        // **D 性能修复（Phase 5）**：原实现对每个 selected session 都
-        // `list_entry_ids`(全库扫描)+ 对全库每 entry `read_entry` 再按
-        // session 过滤，复杂度 O(sessions × total_entries)，真实 16GB 库
-        // 上不可用。改用 Phase 4 已提供的按 session 直接查询
-        // `list_entry_ids_for_session`（`WHERE session_id = ?`，命中索引
-        // `idx_entries_v2_session`），复杂度降为 O(sessions × 本 session
-        // entry 数)。
-        let entries: Vec<Entry> = {
-            let ids = list_entry_ids_for_session(&read_conn, session_id)?;
-            let mut collected = Vec::with_capacity(ids.len());
-            for id in ids {
-                collected.push(read_entry(&read_conn, &id)?);
-            }
-            collected
-        };
+        // **幂等重入判据**：ledger 已记录该 session 达到本次运行的目标
+        // 状态（或更靠后），跳过实际工作——不重新写冷单元、不重新校验/
+        // 删源。这是 NFR6 的核心：进程被杀后重跑，已完成的 session 不
+        // 应被重复处理。
+        if ledger.has_reached(session_id, target_state)? {
+            skipped_already_done_session_ids.push(session_id.clone());
+            continue;
+        }
+
+        let baseline_hwm = read_vm_hwm_kb();
+        let start = Instant::now();
+
+        // 若 ledger 里还没有这个 session 的记录（全新归档），先插入一条
+        // `Archiving` 状态的记录；若已存在（例如已到 `ArchivedNotDeleted`
+        // 但本次要求 `confirm` 删源），保留已有记录，后续直接从
+        // `ArchivedNotDeleted` 转移到 `Deleted`，不重新写冷单元。
+        let existing = ledger.get(session_id)?;
+        let already_archived_not_deleted =
+            matches!(existing.as_ref().map(|r| r.state), Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted));
 
         let cold_path = cold_unit_dir.join(format!("{session_id}.db"));
-        write_cold_unit(&cold_path, session_id, entries.into_iter(), SourceTier::Hot).map_err(
-            |source| PipelineError::Write {
+
+        if !already_archived_not_deleted {
+            if existing.is_none() {
+                ledger.upsert(&LedgerRecord::new_archiving(session_id.clone(), SourceTier::Hot))?;
+            }
+
+            // **D 性能修复（Phase 5）**：原实现对每个 selected session 都
+            // `list_entry_ids`(全库扫描)+ 对全库每 entry `read_entry` 再按
+            // session 过滤，复杂度 O(sessions × total_entries)，真实 16GB 库
+            // 上不可用。改用 Phase 4 已提供的按 session 直接查询
+            // `list_entry_ids_for_session`（`WHERE session_id = ?`，命中索引
+            // `idx_entries_v2_session`），复杂度降为 O(sessions × 本 session
+            // entry 数)。
+            let entries: Vec<Entry> = {
+                let ids = list_entry_ids_for_session(&read_conn, session_id)?;
+                let mut collected = Vec::with_capacity(ids.len());
+                for id in ids {
+                    collected.push(read_entry(&read_conn, &id)?);
+                }
+                collected
+            };
+            let entry_count = entries.len();
+
+            let handle = write_cold_unit(&cold_path, session_id, entries.into_iter(), SourceTier::Hot).map_err(
+                |source| PipelineError::Write {
+                    session_id: session_id.clone(),
+                    source,
+                },
+            )?;
+
+            let elapsed = start.elapsed();
+            let after_hwm = read_vm_hwm_kb();
+            let vm_hwm_delta_kb = match (baseline_hwm, after_hwm) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            let dedup_rate = if entry_count > 0 {
+                Some(1.0 - (handle.stats.unique_object_count as f64 / entry_count as f64).min(1.0))
+            } else {
+                None
+            };
+
+            ledger.transition_to(session_id, LedgerState::ArchivedNotDeleted, |r| {
+                r.cold_unit_path = cold_path.display().to_string();
+                r.cold_unit_bytes = handle.stats.cold_unit_bytes;
+                r.source_bytes = handle.stats.source_bytes;
+                r.verify_passed = Some(true);
+                r.collisions = handle.stats.collisions;
+                r.archived_at_ms = Some(now_unix_ms());
+            })?;
+
+            observability.push(SessionObservability {
                 session_id: session_id.clone(),
-                source,
-            },
-        )?;
+                compression_ratio: handle.stats.compression_ratio(),
+                dedup_rate,
+                unique_object_count: handle.stats.unique_object_count,
+                collisions: handle.stats.collisions,
+                elapsed_ms: elapsed.as_millis(),
+                vm_hwm_delta_kb,
+            });
+        }
+
         archived_session_ids.push(session_id.clone());
 
-        if confirm {
+        if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
             // 删除四闸门要求一个**可写**连接；只读连接（`read_conn`）
             // 无法执行删除事务，需单独打开一个可写连接。
             let write_conn = Connection::open(hot_db)?;
@@ -285,6 +455,9 @@ pub fn run_archive(
                     source: Box::new(source),
                 },
             )?;
+            ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+                r.deleted_at_ms = Some(now_unix_ms());
+            })?;
             deleted_session_ids.push(session_id.clone());
         }
     }
@@ -292,8 +465,46 @@ pub fn run_archive(
     Ok(ArchiveRunReport {
         archived_session_ids,
         deleted_session_ids,
+        skipped_already_done_session_ids,
         excluded_split_session_ids: selection.excluded_split_session_ids,
+        observability,
     })
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// `ledger-status` 子命令：列出全部 ledger 记录（按 session_id 排序）。
+pub fn run_ledger_status(ledger_db: &std::path::Path) -> Result<Vec<LedgerRecord>, PipelineError> {
+    let ledger = LedgerStore::open(ledger_db)?;
+    Ok(ledger.list_all()?)
+}
+
+/// `resume` 子命令：推进卡在中间态（`Archiving`/`ArchivedNotDeleted`）的
+/// session。实现上直接复用 [`run_archive`]（同一套幂等判据），因为
+/// "resume" 与"重跑 archive"在语义上是同一件事——ledger 的
+/// `has_reached` 判据本身就是幂等重入的核心，不需要另起一套"只处理
+/// 中间态"的特殊逻辑（`select_cold_sessions` 选出的候选集是"当前满足
+/// 冷却谓词的完整 session 集合"，其中已完成的部分会被 `run_archive`
+/// 内部的幂等判据自动跳过，不会重复劳动）。
+pub fn run_resume(
+    hot_db: &std::path::Path,
+    tier1_db: Option<&std::path::Path>,
+    cold_unit_dir: &std::path::Path,
+    ledger_db: &std::path::Path,
+    confirm: bool,
+) -> Result<ArchiveRunReport, PipelineError> {
+    // resume 不应该受冷却谓词的时间窗口限制——一个已经开始归档
+    // （`Archiving`/`ArchivedNotDeleted`）的 session 理应可以被推进到底，
+    // 不管它是否仍"冷却"（何况开始归档时它必然已经冷却过一次）。用
+    // 一个足够大的 cutoff（当前时间）确保候选集包含所有已冷却过的
+    // session，包括 ledger 里记录的中间态 session。
+    let cutoff_ms = now_unix_ms();
+    run_archive(hot_db, tier1_db, cutoff_ms, cold_unit_dir, confirm, ledger_db)
 }
 
 #[cfg(test)]

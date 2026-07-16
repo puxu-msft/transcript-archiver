@@ -53,8 +53,9 @@ fn run_archive_writes_correct_entries_per_session_multi_session() {
     let dir = tempfile::tempdir().unwrap();
     let hot_db = make_multi_session_db(dir.path(), 5, 3);
     let cold_unit_dir = dir.path().join("cold");
+    let ledger_db = dir.path().join("ledger.db");
 
-    let report = run_archive(&hot_db, None, 5000, &cold_unit_dir, false).unwrap();
+    let report = run_archive(&hot_db, None, 5000, &cold_unit_dir, false, &ledger_db).unwrap();
 
     assert_eq!(report.archived_session_ids.len(), 5);
     assert!(report.deleted_session_ids.is_empty(), "未传 confirm 不应删除任何源数据");
@@ -89,16 +90,18 @@ fn run_archive_scales_with_session_count_not_total_entries() {
     let dir_small = tempfile::tempdir().unwrap();
     let hot_db_small = make_multi_session_db(dir_small.path(), 15, 2);
     let cold_unit_dir_small = dir_small.path().join("cold");
+    let ledger_db_small = dir_small.path().join("ledger.db");
     let start_small = Instant::now();
-    let report_small = run_archive(&hot_db_small, None, 5000, &cold_unit_dir_small, false).unwrap();
+    let report_small = run_archive(&hot_db_small, None, 5000, &cold_unit_dir_small, false, &ledger_db_small).unwrap();
     let elapsed_small = start_small.elapsed();
     assert_eq!(report_small.archived_session_ids.len(), 15);
 
     let dir_large = tempfile::tempdir().unwrap();
     let hot_db_large = make_multi_session_db(dir_large.path(), 60, 2);
     let cold_unit_dir_large = dir_large.path().join("cold");
+    let ledger_db_large = dir_large.path().join("ledger.db");
     let start_large = Instant::now();
-    let report_large = run_archive(&hot_db_large, None, 5000, &cold_unit_dir_large, false).unwrap();
+    let report_large = run_archive(&hot_db_large, None, 5000, &cold_unit_dir_large, false, &ledger_db_large).unwrap();
     let elapsed_large = start_large.elapsed();
     assert_eq!(report_large.archived_session_ids.len(), 60);
 

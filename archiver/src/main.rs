@@ -1,6 +1,6 @@
 //! CLI 入口，薄封装：解析参数、分派子命令、把内部错误转成友好的进程退出。
 
-use archiver::cli::{Cli, Command, run_archive, run_dry_run, run_status};
+use archiver::cli::{Cli, Command, run_archive, run_dry_run, run_ledger_status, run_resume, run_status};
 use clap::Parser;
 
 fn main() -> anyhow::Result<()> {
@@ -42,23 +42,62 @@ fn main() -> anyhow::Result<()> {
             cutoff_ms,
             cold_unit_dir,
             confirm,
+            ledger_db,
         } => {
+            let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
             let report = run_archive(
                 &hot_db,
                 tier1_db.as_deref(),
                 cutoff_ms,
                 &cold_unit_dir,
                 confirm,
+                &ledger_db,
             )?;
             println!(
-                "archive: 已写冷单元 {} 个 session，已删除 {} 个 session，{} 个因跨层分裂被排除",
+                "archive: 已写冷单元 {} 个 session，已删除 {} 个 session，{} 个因幂等重入被跳过，{} 个因跨层分裂被排除",
                 report.archived_session_ids.len(),
                 report.deleted_session_ids.len(),
+                report.skipped_already_done_session_ids.len(),
                 report.excluded_split_session_ids.len()
             );
+            for obs in &report.observability {
+                println!("  {obs}");
+            }
             if !confirm {
                 println!("（未传 --confirm，仅写冷单元 + 校验，未删除任何源数据）");
             }
+        }
+        Command::LedgerStatus { ledger_db } => {
+            let records = run_ledger_status(&ledger_db)?;
+            println!("ledger 共 {} 条记录:", records.len());
+            for record in &records {
+                println!(
+                    "  session={} state={:?} source_tier={:?} 压缩比={} 冷单元={}",
+                    record.session_id,
+                    record.state,
+                    record.source_tier,
+                    record
+                        .compression_ratio()
+                        .map(|r| format!("{r:.2}x"))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                    record.cold_unit_path,
+                );
+            }
+        }
+        Command::Resume {
+            hot_db,
+            tier1_db,
+            cold_unit_dir,
+            ledger_db,
+            confirm,
+        } => {
+            let report = run_resume(&hot_db, tier1_db.as_deref(), &cold_unit_dir, &ledger_db, confirm)?;
+            println!(
+                "resume: 已推进 {} 个 session（其中 {} 个跳过，{} 个新删除）",
+                report.archived_session_ids.len(),
+                report.skipped_already_done_session_ids.len(),
+                report.deleted_session_ids.len()
+            );
         }
     }
 
