@@ -9,7 +9,10 @@
 //! session-atomic 选择 + 跨层分裂排除）+ `verify`（升级为删除前必过的
 //! 强制流式校验闸门）+ `delete`（FR4/FR5 四闸门删源流水线：dry-run →
 //! 强制校验 → 显式确认 → 冷单元已落持久存储，事务内级联删除 + msg_blob
-//! 孤儿 GC + response_sessions 清理 + 空间回收）。
+//! 孤儿 GC + response_sessions 清理 + 空间回收）。Phase 4 补齐了遗留三层
+//! 吸收：`db::seal_reader`（TIER-1/TIER-2 列式 seal v1/v2 读适配层）、
+//! `db::tier1`（TIER-1 直读+locator 分支）、`merge`（跨层分裂 session
+//! 合并，合并在去重之前）。
 
 pub mod cli;
 pub mod coldunit;
@@ -18,8 +21,10 @@ pub mod db;
 pub mod dedup;
 pub mod delete;
 pub mod ledger;
+pub mod merge;
 pub mod model;
 pub mod normalize;
 pub mod session_select;
 pub mod sse;
 pub mod verify;
+

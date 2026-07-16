@@ -57,6 +57,18 @@ pub fn list_entry_ids(conn: &Connection) -> Result<Vec<String>, HotReadError> {
     Ok(ids)
 }
 
+/// 列出一个数据库里属于指定 `session_id` 的全部 `entries_v2.id`，按
+/// `started_at` 升序（早的在前）——供 Phase 4 `merge.rs` 收集跨层分裂
+/// session 的全部 entry 用（HOT/TIER-1 共用同一 schema，本函数对两者
+/// 都适用，避免各自重复实现一份"按 session 查询"的 SQL）。
+pub fn list_entry_ids_for_session(conn: &Connection, session_id: &str) -> Result<Vec<String>, HotReadError> {
+    let mut stmt = conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1 ORDER BY started_at ASC, id ASC")?;
+    let ids = stmt
+        .query_map([session_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
 /// 读取 `entries_v2` 表当前的全部列名（`PRAGMA table_info` 顺序）。
 ///
 /// 供调用方按需感知列集合（例如 fixture 抽取脚本记录列全集），也是本模块
