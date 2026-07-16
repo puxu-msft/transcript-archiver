@@ -295,6 +295,34 @@ pub enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+
+    /// **孤儿 entry 归档**（`session_id` 为 NULL/空字符串的 entry，
+    /// 没有 session 归属，`session_select.rs` 此前显式排除在 `archive`
+    /// 选择域之外——本命令补上这条「未来单独的孤儿 entry 处理路径」）。
+    ///
+    /// 把 HOT 库全部冷却谓词满足的孤儿 entry 归为**一个**合成容器 session
+    /// （见 [`crate::session_select::NULL_SESSION_CONTAINER_ID`]）写入一个
+    /// 冷单元，强制校验通过后（若 `--confirm`）走四闸门删源——四闸门语义
+    /// 与 `archive` 完全一致：dry-run 默认、强制校验、显式确认、冷单元
+    /// 已落持久存储，缺一不可。
+    ArchiveOrphans {
+        /// HOT `history.db` 路径。
+        #[arg(long)]
+        hot_db: PathBuf,
+        /// 冷却截止时间（Unix 毫秒）：早于此时间的孤儿 entry 才会被选中。
+        #[arg(long)]
+        cutoff_ms: i64,
+        #[arg(long, default_value = "archive")]
+        cold_unit_dir: PathBuf,
+        /// 显式确认删除源数据（四闸门中的「显式确认」）。省略则只写
+        /// 冷单元 + 校验，不删源。
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+        /// ledger sqlite 文件路径。省略则用
+        /// `<cold_unit_dir>/archiver-ledger.db`。
+        #[arg(long)]
+        ledger_db: Option<PathBuf>,
+    },
 }
 
 /// `status` 子命令的统计结果。
@@ -389,6 +417,252 @@ pub fn run_merge_archive(
     let dest_ledger_path = dest.join("archiver-ledger.db");
     let merged_ledger_count = crate::merge_archive::merge_ledgers(sources, &dest_ledger_path)?;
     Ok((report, failures, merged_ledger_count))
+}
+
+/// `archive-orphans` 子命令相关的错误。
+#[derive(Debug, Error)]
+pub enum ArchiveOrphansError {
+    #[error(transparent)]
+    SessionSelect(#[from] SessionSelectError),
+
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
+
+    #[error("sqlite 操作失败: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("读取 HOT entry 失败: {0}")]
+    HotRead(#[from] HotReadError),
+
+    #[error("写冷单元失败: {0}")]
+    Write(#[from] crate::coldunit::writer::WriteError),
+
+    #[error("强制校验失败: {0}")]
+    Verify(Box<VerifyError>),
+
+    #[error("强制校验失败后清理本次冷单元也失败（校验错误: {verify}；清理错误: {cleanup}）")]
+    VerifyCleanup {
+        verify: Box<VerifyError>,
+        #[source]
+        cleanup: std::io::Error,
+    },
+
+    #[error("删除流水线失败: {0}")]
+    Delete(#[from] DeleteError),
+
+    #[error("创建冷单元输出目录失败: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+
+    #[error("内存压力守卫停止孤儿归档: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
+}
+
+/// `archive-orphans` 子命令的一次运行报告。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArchiveOrphansRunReport {
+    /// 本次选出的孤儿 entry_id 总数（0 表示没有满足冷却谓词的孤儿，
+    /// 优雅报告为 0，不是错误——见模块级 TDD 要求「空 fixture 优雅报告
+    /// 0 个」）。
+    pub orphan_entry_count: usize,
+    /// 是否因 ledger 幂等判据已达到目标状态而整体跳过（不重新写/删）。
+    pub skipped_already_done: bool,
+    pub deleted: bool,
+    pub observability: Option<SessionObservability>,
+}
+
+/// `archive-orphans` 子命令：选出 HOT 库全部满足冷却谓词的孤儿 entry
+/// （`session_id IS NULL OR session_id = ''`），合成一个容器 session
+/// （[`crate::session_select::NULL_SESSION_CONTAINER_ID`]）写入单个冷
+/// 单元 → 强制校验 →（若 `confirm`）四闸门删源。
+///
+/// **幂等（NFR6）**：ledger 用固定 key
+/// `NULL_SESSION_CONTAINER_ID`（孤儿容器天然只有一份，不像
+/// `archive`/`archive-legacy` 那样按真实 session_id 区分多条记录）。
+///
+/// **内存有界**：源侧用 [`crate::db::hot::list_entry_ids_for_session`]
+/// 的姐妹函数（本函数内联同款按 id 流式读取），逐个取出立即写入即丢弃；
+/// 写入用 [`write_cold_unit_with_source_bytes`] 流式消费迭代器，不预先
+/// 把全部孤儿 entry collect 进 `Vec`（与 `run_archive` 同款设计取舍，
+/// 理由见该函数文档「D 性能修复」注释——孤儿 entry 数量可能很大
+/// （现网实测 709 条），若先物化成 `Vec` 会重蹈同样的内存回归）。
+pub fn run_archive_orphans(
+    hot_db: &std::path::Path,
+    cutoff_ms: i64,
+    cold_unit_dir: &std::path::Path,
+    confirm: bool,
+    ledger_db: &std::path::Path,
+) -> Result<ArchiveOrphansRunReport, ArchiveOrphansError> {
+    std::fs::create_dir_all(cold_unit_dir)?;
+    let ledger = LedgerStore::open(ledger_db)?;
+    let pressure_monitor = MemoryPressureMonitor::system(Config::default().memory_pressure);
+
+    let container_id = session_select::NULL_SESSION_CONTAINER_ID;
+
+    let orphan_ids =
+        session_select::select_cold_orphan_entry_ids(hot_db, &SessionSelectConfig { cutoff_ms })?;
+
+    if orphan_ids.is_empty() {
+        return Ok(ArchiveOrphansRunReport::default());
+    }
+
+    let target_state = if confirm {
+        LedgerState::Deleted
+    } else {
+        LedgerState::ArchivedNotDeleted
+    };
+
+    if ledger.has_reached(container_id, target_state)? {
+        return Ok(ArchiveOrphansRunReport {
+            orphan_entry_count: orphan_ids.len(),
+            skipped_already_done: true,
+            deleted: false,
+            observability: None,
+        });
+    }
+
+    pressure_monitor.ensure_not_critical()?;
+
+    let read_conn = connection::open_readonly(hot_db)?;
+    let entry_reader = HotEntryReader::new(&read_conn)?;
+    let cold_path = cold_unit_dir.join(format!("{container_id}.db"));
+
+    let existing = ledger.get(container_id)?;
+    let already_archived_not_deleted = matches!(
+        existing.as_ref().map(|r| r.state),
+        Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted)
+    );
+
+    let mut observability = None;
+
+    if !already_archived_not_deleted {
+        if existing.is_none() {
+            ledger.upsert(&LedgerRecord::new_archiving(
+                container_id.to_string(),
+                SourceTier::Hot,
+            ))?;
+        }
+
+        let baseline_hwm = read_vm_hwm_kb();
+        let start = Instant::now();
+        let entry_count = orphan_ids.len();
+
+        let placeholders = orphan_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let params: Vec<&dyn rusqlite::ToSql> = orphan_ids
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let head_bytes: i64 = read_conn.query_row(
+            &format!("SELECT COALESCE(SUM(LENGTH(blob_gz)), 0) FROM entries_v2 WHERE id IN ({placeholders})"),
+            params.as_slice(),
+            |row| row.get(0),
+        )?;
+        let stage_bytes: i64 = read_conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(LENGTH(blob_gz)), 0) FROM entry_stages WHERE entry_id IN ({placeholders})"
+            ),
+            params.as_slice(),
+            |row| row.get(0),
+        )?;
+        let compressed_source_bytes = head_bytes + stage_bytes;
+
+        let entries_iter = orphan_ids.iter().map(|id| {
+            entry_reader
+                .read_entry(id)
+                .unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
+        });
+
+        let handle = write_cold_unit_with_source_bytes(
+            &cold_path,
+            container_id,
+            entries_iter,
+            SourceTier::Hot,
+            compressed_source_bytes.max(0) as u64,
+        )?;
+
+        if !confirm {
+            crate::verify::verify_cold_unit_against_source_for_entry_ids(
+                &cold_path,
+                &read_conn,
+                &orphan_ids,
+                container_id,
+            )
+            .map_err(|source| cleanup_after_orphans_verify_failure(&cold_path, source))?;
+        }
+
+        let elapsed = start.elapsed();
+        let after_hwm = read_vm_hwm_kb();
+        let vm_hwm_delta_kb = match (baseline_hwm, after_hwm) {
+            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            _ => None,
+        };
+        let dedup_rate = if entry_count > 0 {
+            Some(1.0 - (handle.stats.unique_object_count as f64 / entry_count as f64).min(1.0))
+        } else {
+            None
+        };
+
+        ledger.transition_to(container_id, LedgerState::ArchivedNotDeleted, |r| {
+            r.cold_unit_path = cold_path.display().to_string();
+            r.cold_unit_bytes = handle.stats.cold_unit_bytes;
+            r.source_bytes = handle.stats.source_bytes;
+            r.verify_passed = (!confirm).then_some(true);
+            r.collisions = handle.stats.collisions;
+            r.archived_at_ms = Some(now_unix_ms());
+        })?;
+
+        observability = Some(SessionObservability {
+            session_id: container_id.to_string(),
+            compression_ratio: handle.stats.compression_ratio(),
+            dedup_rate,
+            unique_object_count: handle.stats.unique_object_count,
+            collisions: handle.stats.collisions,
+            elapsed_ms: elapsed.as_millis(),
+            delete_elapsed_ms: None,
+            vm_hwm_delta_kb,
+        });
+    }
+
+    let mut deleted = false;
+    if confirm && !ledger.has_reached(container_id, LedgerState::Deleted)? {
+        let delete_start = Instant::now();
+        let write_conn = connection::open_readwrite_busy(hot_db)?;
+        delete::delete_orphan_entries(&write_conn, &cold_path, &orphan_ids, true)?;
+        delete::finalize_delete_batch(&write_conn)?;
+        ledger.transition_to(container_id, LedgerState::Deleted, |r| {
+            r.verify_passed = Some(true);
+            r.deleted_at_ms = Some(now_unix_ms());
+        })?;
+        if let Some(observation) = observability.as_mut() {
+            observation.delete_elapsed_ms = Some(delete_start.elapsed().as_millis());
+        }
+        deleted = true;
+    }
+
+    Ok(ArchiveOrphansRunReport {
+        orphan_entry_count: orphan_ids.len(),
+        skipped_already_done: false,
+        deleted,
+        observability,
+    })
+}
+
+fn cleanup_after_orphans_verify_failure(
+    cold_path: &std::path::Path,
+    verify: VerifyError,
+) -> ArchiveOrphansError {
+    match std::fs::remove_file(cold_path) {
+        Ok(()) => ArchiveOrphansError::Verify(Box::new(verify)),
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {
+            ArchiveOrphansError::Verify(Box::new(verify))
+        }
+        Err(cleanup) => ArchiveOrphansError::VerifyCleanup {
+            verify: Box::new(verify),
+            cleanup,
+        },
+    }
 }
 
 /// `dry-run`/`archive` 子命令相关的错误。

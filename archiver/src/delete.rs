@@ -192,6 +192,228 @@ pub fn dry_run(conn: &Connection, session_id: &str) -> Result<DryRunReport, Dele
     })
 }
 
+/// 与 [`dry_run`] 相同的只读预告，但用于**孤儿 entry**
+/// （`session_id IS NULL OR session_id = ''`）——`archive-orphans` 子命令
+/// 专用。只执行 SELECT，不做任何写操作。
+pub fn dry_run_orphans(conn: &Connection) -> Result<DryRunReport, DeleteError> {
+    let entry_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM entries_v2 WHERE session_id IS NULL OR session_id = ''",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let entry_stage_row_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM entry_stages WHERE entry_id IN (SELECT id FROM entries_v2 WHERE session_id IS NULL OR session_id = '')",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let req_aux_row_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM req_aux WHERE req_id IN (SELECT id FROM entries_v2 WHERE session_id IS NULL OR session_id = '')",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let (estimated_msg_blob_orphan_rows, estimated_msg_blob_orphan_bytes) = if table_exists(
+        conn, "req_msg",
+    )? && table_exists(
+        conn, "msg_blob",
+    )? {
+        let (rows, bytes): (i64, Option<i64>) = conn.query_row(
+                "SELECT COUNT(*), SUM(LENGTH(text)) FROM msg_blob
+                 WHERE hash IN (SELECT hash FROM req_msg WHERE req_id IN (SELECT id FROM entries_v2 WHERE session_id IS NULL OR session_id = ''))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM req_msg
+                       WHERE req_msg.hash = msg_blob.hash
+                         AND req_msg.req_id NOT IN (SELECT id FROM entries_v2 WHERE session_id IS NULL OR session_id = '')
+                   )",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        (Some(rows), Some(bytes.unwrap_or(0)))
+    } else {
+        (None, None)
+    };
+
+    let estimated_response_sessions_rows = if table_exists(conn, "response_sessions")? {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM response_sessions WHERE session_id IS NULL OR session_id = ''",
+            [],
+            |row| row.get(0),
+        )?;
+        Some(count)
+    } else {
+        None
+    };
+
+    Ok(DryRunReport {
+        session_id: crate::session_select::NULL_SESSION_CONTAINER_ID.to_string(),
+        entry_count,
+        entry_stage_row_count,
+        req_aux_row_count,
+        estimated_msg_blob_orphan_rows,
+        estimated_msg_blob_orphan_bytes,
+        estimated_response_sessions_rows,
+    })
+}
+
+/// **孤儿 entry 删除四闸门流水线**（`archive-orphans` 子命令专用）：
+/// 与 [`delete_session`] 同一套四闸门（确认 → 强制校验 → 持久化校验 →
+/// 级联删除+GC），唯二区别：
+/// 1. 校验用 [`crate::verify::verify_cold_unit_against_source_for_entry_ids`]
+///    （期望集合是调用方传入的孤儿 entry_id 列表，而非按 session_id 反查
+///    ——理由见该函数文档）。
+/// 2. 删除谓词是 `session_id IS NULL OR session_id = ''`，而不是
+///    `session_id = ?`（孤儿 entry 天然没有单一 session_id 可供匹配）。
+///
+/// `cold_unit_path` 必须是 [`crate::coldunit::writer::write_cold_unit`]
+/// 完整写入（容器 session_id 为
+/// `crate::session_select::NULL_SESSION_CONTAINER_ID`）的冷单元；
+/// `expected_entry_ids` 必须与写入该冷单元时使用的孤儿 entry_id 集合
+/// 完全一致（通常直接复用
+/// [`crate::session_select::select_cold_orphan_entry_ids`] 的返回值）。
+///
+/// 危险红线同 [`delete_session`]：`conn` 必须指向**拷贝**。
+pub fn delete_orphan_entries(
+    conn: &Connection,
+    cold_unit_path: &Path,
+    expected_entry_ids: &[String],
+    confirmed: bool,
+) -> Result<DeleteReport, DeleteError> {
+    if !confirmed {
+        return Err(DeleteError::NotConfirmed);
+    }
+
+    // 幂等短路：源侧孤儿已全部清空 + 冷单元非空持久存在 ⇒ 视为已完成的
+    // 重放调用（同 `delete_session_with_maintenance` 的幂等窗口修复，
+    // 理由不再重复展开）。
+    let source_already_empty = orphans_have_no_rows(conn)?;
+    if source_already_empty {
+        let cold_unit_entry_count = read_cold_unit_manifest_entry_count(cold_unit_path)?;
+        if cold_unit_entry_count > 0 {
+            return Ok(DeleteReport {
+                session_id: crate::session_select::NULL_SESSION_CONTAINER_ID.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+
+    let verify_report = verify::verify_cold_unit_against_source_for_entry_ids(
+        cold_unit_path,
+        conn,
+        expected_entry_ids,
+        crate::session_select::NULL_SESSION_CONTAINER_ID,
+    )?;
+
+    assert_cold_unit_durable(cold_unit_path, verify_report.checked_entry_count)?;
+
+    for table in [
+        "entry_stages",
+        "req_aux",
+        "req_msg",
+        "msg_blob",
+        "response_sessions",
+    ] {
+        if !table_exists(conn, table)? {
+            return Err(DeleteError::MissingTable {
+                table: static_table_name(table),
+            });
+        }
+    }
+
+    MemoryPressureMonitor::system(MemoryPressureConfig::default()).ensure_not_critical()?;
+    conn.execute("BEGIN IMMEDIATE", [])?;
+    let outcome = run_orphan_delete_transaction_with_gc(conn);
+    match outcome {
+        Ok(report) => {
+            conn.execute("COMMIT", [])?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(err)
+        }
+    }
+}
+
+fn orphans_have_no_rows(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    let has_any: bool = conn
+        .query_row(
+            "SELECT 1 FROM entries_v2 WHERE session_id IS NULL OR session_id = '' LIMIT 1",
+            [],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(!has_any)
+}
+
+/// 事务体：孤儿 entry 版本的级联删除 + GC，删除语义与
+/// [`run_delete_transaction_with_gc`] 一致，谓词换成
+/// `session_id IS NULL OR session_id = ''`。
+fn run_orphan_delete_transaction_with_gc(conn: &Connection) -> Result<DeleteReport, DeleteError> {
+    let entry_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM entries_v2 WHERE session_id IS NULL OR session_id = ''")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    if entry_ids.is_empty() {
+        return Ok(DeleteReport {
+            session_id: crate::session_select::NULL_SESSION_CONTAINER_ID.to_string(),
+            ..Default::default()
+        });
+    }
+
+    let placeholders = entry_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let params: Vec<&dyn rusqlite::ToSql> = entry_ids
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+
+    let deleted_entry_stage_row_count = conn.execute(
+        &format!("DELETE FROM entry_stages WHERE entry_id IN ({placeholders})"),
+        params.as_slice(),
+    )? as i64;
+
+    let deleted_req_msg_row_count = conn.execute(
+        &format!("DELETE FROM req_msg WHERE req_id IN ({placeholders})"),
+        params.as_slice(),
+    )? as i64;
+
+    let deleted_req_aux_row_count = conn.execute(
+        &format!("DELETE FROM req_aux WHERE req_id IN ({placeholders})"),
+        params.as_slice(),
+    )? as i64;
+
+    let deleted_entry_count = conn.execute(
+        "DELETE FROM entries_v2 WHERE session_id IS NULL OR session_id = ''",
+        [],
+    )? as i64;
+
+    let gc_msg_blob_row_count = conn.execute(
+        "DELETE FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
+        [],
+    )? as i64;
+
+    let gc_response_sessions_row_count = conn.execute(
+        "DELETE FROM response_sessions WHERE session_id IS NULL OR session_id = ''",
+        [],
+    )? as i64;
+
+    Ok(DeleteReport {
+        session_id: crate::session_select::NULL_SESSION_CONTAINER_ID.to_string(),
+        deleted_entry_count,
+        deleted_entry_stage_row_count,
+        deleted_req_aux_row_count,
+        deleted_req_msg_row_count,
+        gc_msg_blob_row_count,
+        gc_response_sessions_row_count,
+    })
+}
+
 /// 一次成功删除的统计（供 ledger/日志记录）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteReport {
@@ -991,5 +1213,214 @@ mod tests {
         let missing = dir.path().join("does_not_exist.db");
         let result = assert_cold_unit_durable(&missing, 1);
         assert!(matches!(result, Err(DeleteError::NotDurable { .. })));
+    }
+
+    fn zstd_json(value: &serde_json::Value) -> Vec<u8> {
+        zstd::stream::encode_all(serde_json::to_vec(value).unwrap().as_slice(), 3).unwrap()
+    }
+
+    fn make_full_schema_db_with_orphans(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("orphans.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entries_v2 (id TEXT PRIMARY KEY, session_id TEXT, started_at INTEGER, status TEXT, blob_gz BLOB);
+             CREATE TABLE entry_stages (entry_id TEXT, stage TEXT, attempt_index INTEGER, blob_gz BLOB);
+             CREATE TABLE req_aux (req_id TEXT, source TEXT, text TEXT);
+             CREATE TABLE req_msg (req_id TEXT, pos INTEGER, hash TEXT);
+             CREATE TABLE msg_blob (hash TEXT PRIMARY KEY, text TEXT NOT NULL);
+             CREATE TABLE response_sessions (response_id TEXT PRIMARY KEY, session_id TEXT);",
+        )
+        .unwrap();
+
+        // 孤儿 entry：session_id 为 NULL 与空字符串两种形式，`blob_gz` 是
+        // 真实压缩内容（须与 `make_orphan_entries()` 构造的 `head_payload`
+        // 一致，供强制校验闸门真正比对，而非用哑字节糊弄过去）。
+        let orphan1_head = serde_json::json!({"messages": [{"role": "user", "content": "orphan 1"}]});
+        let orphan2_head = serde_json::json!({"messages": [{"role": "user", "content": "orphan 2"}]});
+        let normal_head = serde_json::json!({"messages": [{"role": "user", "content": "normal"}]});
+
+        conn.execute(
+            "INSERT INTO entries_v2 (id, session_id, started_at, status, blob_gz) VALUES (?1, NULL, ?2, ?3, ?4)",
+            rusqlite::params!["orphan-1", 1000i64, "completed", zstd_json(&orphan1_head)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries_v2 (id, session_id, started_at, status, blob_gz) VALUES (?1, '', ?2, ?3, ?4)",
+            rusqlite::params!["orphan-2", 2000i64, "completed", zstd_json(&orphan2_head)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries_v2 (id, session_id, started_at, status, blob_gz) VALUES (?1, 's1', ?2, ?3, ?4)",
+            rusqlite::params!["e-normal", 1000i64, "completed", zstd_json(&normal_head)],
+        )
+        .unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO msg_blob VALUES ('hash-orphan-only', 'only referenced by orphan-1'),
+                                          ('hash-shared', 'shared with normal session');
+             INSERT INTO req_msg VALUES ('orphan-1', 0, 'hash-orphan-only');
+             INSERT INTO req_msg VALUES ('orphan-1', 1, 'hash-shared');
+             INSERT INTO req_msg VALUES ('e-normal', 0, 'hash-shared');
+
+             INSERT INTO response_sessions VALUES ('resp-orphan', NULL);
+             INSERT INTO response_sessions VALUES ('resp-normal', 's1');",
+        )
+        .unwrap();
+        path
+    }
+
+    fn make_orphan_entries() -> Vec<crate::model::Entry> {
+        let mut scalars1 = serde_json::Map::new();
+        scalars1.insert("started_at".to_string(), serde_json::json!(1000));
+        scalars1.insert("status".to_string(), serde_json::json!("completed"));
+        let mut scalars2 = serde_json::Map::new();
+        scalars2.insert("started_at".to_string(), serde_json::json!(2000));
+        scalars2.insert("status".to_string(), serde_json::json!("completed"));
+        vec![
+            crate::model::Entry {
+                id: "orphan-1".to_string(),
+                session_id: None,
+                scalars: scalars1,
+                head_payload: serde_json::json!({"messages": [{"role": "user", "content": "orphan 1"}]}),
+                stages: Vec::new(),
+                aux: Vec::new(),
+            },
+            crate::model::Entry {
+                id: "orphan-2".to_string(),
+                session_id: Some(String::new()),
+                scalars: scalars2,
+                head_payload: serde_json::json!({"messages": [{"role": "user", "content": "orphan 2"}]}),
+                stages: Vec::new(),
+                aux: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn dry_run_orphans_only_counts_null_and_empty_session_id_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_full_schema_db_with_orphans(dir.path());
+        let conn = Connection::open(&path).unwrap();
+
+        let report = dry_run_orphans(&conn).unwrap();
+        assert_eq!(report.entry_count, 2, "只应统计 2 个孤儿 entry");
+        assert_eq!(
+            report.estimated_msg_blob_orphan_rows,
+            Some(1),
+            "只有 hash-orphan-only 会在孤儿删除后成为孤儿"
+        );
+        assert_eq!(report.estimated_response_sessions_rows, Some(1));
+    }
+
+    #[test]
+    fn delete_orphan_entries_rejects_when_not_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_full_schema_db_with_orphans(dir.path());
+        let conn = Connection::open(&path).unwrap();
+        let cold_unit_path = dir.path().join("cold.db");
+        let ids = vec!["orphan-1".to_string(), "orphan-2".to_string()];
+
+        let result = delete_orphan_entries(&conn, &cold_unit_path, &ids, false);
+        assert!(matches!(result, Err(DeleteError::NotConfirmed)));
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_v2 WHERE session_id IS NULL OR session_id = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 2, "未确认时孤儿源数据必须保持原样");
+    }
+
+    #[test]
+    fn delete_orphan_entries_end_to_end_lossless_and_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_full_schema_db_with_orphans(dir.path());
+        let conn = Connection::open(&path).unwrap();
+        let cold_unit_path = dir.path().join("orphans_cold.db");
+
+        let entries = make_orphan_entries();
+        let handle = crate::coldunit::writer::write_cold_unit(
+            &cold_unit_path,
+            crate::session_select::NULL_SESSION_CONTAINER_ID,
+            entries,
+            crate::ledger::SourceTier::Hot,
+        )
+        .unwrap();
+        assert_eq!(handle.stats.entry_count, 2);
+
+        // 无损性核心断言：容器 session_id 只用于 cold_meta，`manifest_entry`
+        // 里每个 entry 自己的 session_id 仍是 NULL/空字符串，还原后不会被
+        // 错误地"过继"给容器名。
+        let assembled = crate::coldunit::reader::read_cold_unit(&cold_unit_path).unwrap();
+        assert_eq!(
+            assembled.session_id,
+            crate::session_select::NULL_SESSION_CONTAINER_ID
+        );
+        let mut by_id: std::collections::HashMap<_, _> = assembled
+            .entries
+            .iter()
+            .map(|e| (e.entry_id.clone(), e.session_id.clone()))
+            .collect();
+        assert_eq!(by_id.remove("orphan-1").unwrap(), None);
+        assert_eq!(by_id.remove("orphan-2").unwrap(), Some(String::new()));
+
+        let ids = vec!["orphan-1".to_string(), "orphan-2".to_string()];
+        let report = delete_orphan_entries(&conn, &cold_unit_path, &ids, true).unwrap();
+        assert_eq!(report.deleted_entry_count, 2);
+        assert_eq!(report.gc_msg_blob_row_count, 1, "hash-orphan-only 应被 GC");
+        assert_eq!(report.gc_response_sessions_row_count, 1);
+
+        let remaining_orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_v2 WHERE session_id IS NULL OR session_id = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_orphans, 0);
+
+        // 非孤儿 entry 及其引用的共享 msg_blob 不受影响。
+        let normal_still_there: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_v2 WHERE id = 'e-normal'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(normal_still_there, 1, "非孤儿 entry 不应受影响");
+        let shared_blob_still_there: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM msg_blob WHERE hash = 'hash-shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_blob_still_there, 1, "仍被 e-normal 引用的共享 msg_blob 不应被 GC");
+    }
+
+    #[test]
+    fn delete_orphan_entries_is_idempotent_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_full_schema_db_with_orphans(dir.path());
+        let conn = Connection::open(&path).unwrap();
+        let cold_unit_path = dir.path().join("orphans_cold.db");
+
+        crate::coldunit::writer::write_cold_unit(
+            &cold_unit_path,
+            crate::session_select::NULL_SESSION_CONTAINER_ID,
+            make_orphan_entries(),
+            crate::ledger::SourceTier::Hot,
+        )
+        .unwrap();
+
+        let ids = vec!["orphan-1".to_string(), "orphan-2".to_string()];
+        delete_orphan_entries(&conn, &cold_unit_path, &ids, true).unwrap();
+
+        // 重放同一次调用（模拟进程在 ledger 转移前被杀后 resume 重跑）：
+        // 源已空，应走幂等短路，不报错、不重复删除。
+        let replay = delete_orphan_entries(&conn, &cold_unit_path, &ids, true).unwrap();
+        assert_eq!(replay.deleted_entry_count, 0);
     }
 }

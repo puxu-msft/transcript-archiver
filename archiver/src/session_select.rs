@@ -39,6 +39,19 @@ use thiserror::Error;
 
 use crate::db::connection::{self, ConnectionError};
 
+/// **孤儿 entry 归档的合成容器 session_id**（`archive-orphans` 子命令，
+/// 见 `cli::run_archive_orphans`）。孤儿 entry（`session_id` 为 NULL/空
+/// 字符串）没有真实 session 归属，谈不上「session-atomic」，但冷单元
+/// 一个文件仍需要一个 `cold_meta.session_id` 值（`coldunit::format`
+/// schema 要求）——这里用一个不可能与真实 session_id 冲突的固定字符串
+/// 作为**容器名**，仅用于该冷单元文件的元信息/文件名，**不会**写入任何
+/// 单个 entry 的 `manifest_entry.session_id` 列（`coldunit::writer::
+/// SessionWriter::write_entry` 写入的是 `entry.session_id`，即每个孤儿
+/// entry 自己原样保留的 `None`/空字符串——见该函数往 `manifest_entry`
+/// 表 INSERT 的语句），因此归档 → 还原是无损的：每个孤儿 entry 还原后
+/// `session_id` 仍是 NULL/空字符串，不会被错误地"过继"给这个容器名。
+pub const NULL_SESSION_CONTAINER_ID: &str = "__null_session__";
+
 /// session 选择相关的错误。
 #[derive(Debug, Error)]
 pub enum SessionSelectError {
@@ -86,8 +99,11 @@ pub struct SelectionResult {
 /// **session_id 为 NULL/空字符串的孤儿 entry**（Phase 0 已实测存在）：
 /// 直接排除在选择域之外，不当作一个正常 session 处理——这类 entry 没有
 /// session 归属，谈不上「session-atomic」，且直接归档单个孤儿 entry 会
-/// 破坏「冷单元按 session 自包含」的 G5 设计，留给未来单独的孤儿 entry
-/// 处理路径（未在本 Phase 范围内，若有需要在报告中提出）。
+/// 破坏「冷单元按 session 自包含」的 G5 设计。孤儿 entry 的独立处理路径
+/// 见 [`select_cold_orphan_entry_ids`] + `cli::run_archive_orphans`
+/// （`archive-orphans` 子命令）：把全部孤儿 entry 合成进**一个**容器
+/// session（[`NULL_SESSION_CONTAINER_ID`]）单独归档，不与本函数的正常
+/// session 选择域混在一起。
 pub fn select_cold_sessions(
     hot_db_path: &Path,
     tier1_db_path: Option<&Path>,
@@ -112,6 +128,34 @@ pub fn select_cold_sessions(
         selected_session_ids: selected,
         excluded_split_session_ids,
     })
+}
+
+/// **孤儿 entry 选择**（`session_id IS NULL OR session_id = ''`）：按
+/// `started_at < cutoff_ms` 冷却谓词选出全部孤儿 entry 的 id 列表（升序，
+/// 与 [`select_cold_sessions`] 的"先处理最老的"惯例一致）。
+///
+/// 与 [`select_cold_sessions`] 的关键区别：孤儿 entry 没有 session
+/// 归属，谈不上「session-atomic」（不需要「同一 session 全部冷却才选」
+/// 的 `HAVING MAX(...)` 语义），冷却谓词直接逐 entry 判定
+/// `started_at < cutoff_ms`。也不做跨层排除检查——孤儿 entry 是否在
+/// TIER-1/TIER-2 有残留不是本函数关心的问题（`archive-orphans` 子命令
+/// 目前只处理 HOT 侧孤儿，TIER-1/TIER-2 孤儿吸收留给未来扩展，若有需要
+/// 在报告中提出）。
+pub fn select_cold_orphan_entry_ids(
+    hot_db_path: &Path,
+    config: &SessionSelectConfig,
+) -> Result<Vec<String>, SessionSelectError> {
+    let conn = connection::open_readonly(hot_db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM entries_v2
+         WHERE (session_id IS NULL OR session_id = '')
+           AND started_at < ?1
+         ORDER BY started_at ASC, id ASC",
+    )?;
+    let ids = stmt
+        .query_map([config.cutoff_ms], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
 }
 
 /// 把一个文件系统路径编码进 sqlite URI 的 `file:` scheme（供
@@ -323,6 +367,38 @@ mod tests {
             result.selected_session_ids,
             vec!["older".to_string(), "newer".to_string()]
         );
+    }
+
+    #[test]
+    fn select_cold_orphan_entry_ids_picks_null_and_empty_session_id_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_hot_db(dir.path(), "hot.db");
+        let conn = Connection::open(&path).unwrap();
+
+        insert_entry(&conn, "e1", None, 1000);
+        insert_entry(&conn, "e2", Some(""), 1500);
+        insert_entry(&conn, "e3", Some("s1"), 1000);
+        // 未冷却的孤儿（晚于 cutoff）不应被选中。
+        insert_entry(&conn, "e4", None, 9999);
+        drop(conn);
+
+        let ids =
+            select_cold_orphan_entry_ids(&path, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
+
+        assert_eq!(ids, vec!["e1".to_string(), "e2".to_string()]);
+    }
+
+    #[test]
+    fn select_cold_orphan_entry_ids_returns_empty_when_no_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_hot_db(dir.path(), "hot.db");
+        let conn = Connection::open(&path).unwrap();
+        insert_entry(&conn, "e1", Some("s1"), 1000);
+        drop(conn);
+
+        let ids =
+            select_cold_orphan_entry_ids(&path, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
+        assert!(ids.is_empty());
     }
 
     #[test]

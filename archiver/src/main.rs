@@ -1,9 +1,9 @@
 //! CLI 入口，薄封装：解析参数、分派子命令、把内部错误转成友好的进程退出。
 
 use archiver::cli::{
-    Cli, Command, default_parallel_jobs, run_archive_legacy_parallel, run_archive_parallel,
-    run_dry_run, run_ledger_status, run_merge_archive, run_resume, run_status,
-    run_verify_integrity,
+    Cli, Command, default_parallel_jobs, run_archive_legacy_parallel, run_archive_orphans,
+    run_archive_parallel, run_dry_run, run_ledger_status, run_merge_archive, run_resume,
+    run_status, run_verify_integrity,
 };
 use clap::Parser;
 
@@ -186,6 +186,36 @@ fn main() -> anyhow::Result<()> {
             }
             if !confirm {
                 println!("（未传 --confirm，仅写冷单元 + 多源校验，未删除任何源数据/seal 文件）");
+            }
+        }
+        Command::ArchiveOrphans {
+            hot_db,
+            cutoff_ms,
+            cold_unit_dir,
+            confirm,
+            ledger_db,
+        } => {
+            let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
+            let report =
+                run_archive_orphans(&hot_db, cutoff_ms, &cold_unit_dir, confirm, &ledger_db)?;
+            if report.orphan_entry_count == 0 {
+                println!("archive-orphans: 没有满足冷却谓词的孤儿 entry（session_id 为 NULL/空字符串），无需处理");
+            } else if report.skipped_already_done {
+                println!(
+                    "archive-orphans: {} 个孤儿 entry，因幂等重入已达目标状态被跳过",
+                    report.orphan_entry_count
+                );
+            } else {
+                println!(
+                    "archive-orphans: 已归档 {} 个孤儿 entry，已删除={}",
+                    report.orphan_entry_count, report.deleted,
+                );
+                if let Some(obs) = &report.observability {
+                    println!("  {obs}");
+                }
+                if !confirm {
+                    println!("（未传 --confirm，仅写冷单元 + 校验，未删除任何源数据）");
+                }
             }
         }
         Command::VerifyIntegrity { cold_unit } => {

@@ -437,6 +437,57 @@ pub fn verify_cold_unit_against_sources_allow_partial(
     })
 }
 
+/// **孤儿 entry 校验**（`archive-orphans` 子命令专用）：与
+/// [`verify_cold_unit_against_source`] 的流式逐 entry 比对逻辑完全一致，
+/// 唯一区别是期望 entry_id 集合**由调用方直接提供**（`expected_entry_ids`），
+/// 而不是像 [`collect_expected_ids`] 那样按 `session_id` 查询——孤儿 entry
+/// 在源库里的 `session_id` 列本身是 NULL/空字符串，不等于冷单元的合成
+/// 容器 session_id（见 `session_select::NULL_SESSION_CONTAINER_ID`
+/// 文档），无法用「按 session_id 查询」的方式反查期望集合。调用方
+/// （`cli::run_archive_orphans`）已经在选择阶段拿到了完整的孤儿 entry_id
+/// 列表，直接把它作为期望集合传入即可，不需要另一条查询路径。
+///
+/// `session_id` 参数只用于 TIER-2 seal 校验分支（转发给
+/// `seal_reader::read_sealed_entry`），孤儿场景目前只处理 HOT 源，传空
+/// 字符串占位即可；未来若扩展到 TIER-1/TIER-2 孤儿吸收，调用方应传入
+/// 合成容器 session_id。
+pub fn verify_cold_unit_against_source_for_entry_ids(
+    cold_unit_path: &Path,
+    source_conn: &Connection,
+    expected_entry_ids: &[String],
+    session_id: &str,
+) -> Result<VerifyReport, VerifyError> {
+    let sources = VerifySources {
+        hot: Some(source_conn),
+        tier1: None,
+        tier2_seal_files: Vec::new(),
+    };
+    let expected_set: std::collections::HashSet<&str> =
+        expected_entry_ids.iter().map(|s| s.as_str()).collect();
+    let expected_count = expected_set.len();
+    let readers = VerifyReaders::new(&sources)?;
+
+    let checked_entry_count = verify_entries_streamed(
+        cold_unit_path,
+        &sources,
+        &readers,
+        session_id,
+        Some(&expected_set),
+    )?;
+
+    if checked_entry_count != expected_count {
+        return Err(VerifyError::EntryCountMismatch {
+            session_id: session_id.to_string(),
+            expected: expected_count,
+            actual: checked_entry_count,
+        });
+    }
+
+    Ok(VerifyReport {
+        checked_entry_count,
+    })
+}
+
 /// 收集 `session_id` 在三层的期望 entry_id 并集（去重，供
 /// [`verify_cold_unit_against_sources`] 校验「数量对得上」）。三层理论上
 /// 互斥（同 [`crate::merge`] 的假设），这里用 `HashMap` 去重只是防御性的
