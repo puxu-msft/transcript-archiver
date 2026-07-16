@@ -23,6 +23,7 @@ pub mod delete;
 pub mod ledger;
 pub mod memory_pressure;
 pub mod merge;
+pub mod merge_archive;
 pub mod model;
 pub mod normalize;
 pub mod session_select;

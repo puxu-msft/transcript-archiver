@@ -363,7 +363,11 @@ impl LedgerStore {
 
 /// 状态在 `Archiving < ArchivedNotDeleted < Deleted` 这条单向线上的序号，
 /// 供 [`LedgerStore::has_reached`] 做"是否已完成到或超过"的比较。
-fn state_rank(state: LedgerState) -> u8 {
+///
+/// `pub(crate)`：`crate::merge_archive`（§12 merge-archive）合并多个
+/// source 目录的 ledger 记录时，需要按"更完整的状态优先"选取，复用同
+/// 一套排序，不重新定义一套状态优先级（DRY，避免两处定义漂移）。
+pub(crate) fn state_rank(state: LedgerState) -> u8 {
     match state {
         LedgerState::Archiving => 0,
         LedgerState::ArchivedNotDeleted => 1,
