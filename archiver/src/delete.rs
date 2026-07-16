@@ -47,7 +47,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 
-use crate::verify::{self, VerifyError};
+use crate::verify::{self, VerifyError, VerifySources};
 
 /// 删除流水线相关的错误。**任何一个变体都代表「删除未执行/未完成，源
 /// 数据应保持原样」**——`delete_session`/`incremental_reclaim`/
@@ -87,6 +87,15 @@ pub enum DeleteError {
 
     #[error("查询磁盘可用空间失败: {0}")]
     DiskSpace(#[source] std::io::Error),
+
+    #[error(
+        "跨层删除已提交（数据库行已清理），但物理 seal 文件删除失败（file={file}）: {source} —— 可安全重试（文件已不存在时删除是幂等 no-op，重试只会再次尝试删除同一个文件）"
+    )]
+    SealFileRemoval {
+        file: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// dry-run 报告：将删除的范围 + 预计回收空间（**含** msg_blob 孤儿估算，
@@ -481,6 +490,271 @@ fn static_table_name(name: &str) -> &'static str {
         "response_sessions" => "response_sessions",
         _ => "unknown",
     }
+}
+
+/// **Phase 5 C 块（跨层删除 + seal 文件回收，major 集成缝）**：merged/
+/// 遗留 session 吸收校验通过后的**跨层回收面**。
+///
+/// 现状 [`delete_session`] 是单库单 session 行级删除，覆盖不到：
+/// (a) TIER-1 `archive.db` 内该 session 的级联行（`entries_v2`/
+///     `entry_stages`/`req_aux`/`req_msg`/`msg_blob` GC）+ `tier1_locator`
+///     行；
+/// (b) TIER-2 seal 独立文件删除 + `tier2_manifest` 行清理（seal 是文件
+///     而非数据库行，Phase 3 现有的行级 SQL 删除机制天然覆盖不到）；
+/// (c) `archive-t1-<session>.db` 列式文件（若该 session 在 TIER-1 侧已被
+///     `tier1-compact` 处理过——本函数不直接删这个文件，因为它属于
+///     `tier1_locator` 索引的引用目标，语义上等同 (b) 的处理方式，若
+///     需要清理留待未来的 `tier1_locator` seal 文件回收扩展，本 Phase
+///     聚焦 kick-off 明确点名的 (a)(b)(c) 中"seal 独立文件"这一类）。
+///
+/// 复用四闸门（校验用 [`crate::verify::verify_cold_unit_against_sources`]
+/// 多源版本，因为 merged 冷单元的期望集是三层并集）；确认/持久化闸门与
+/// [`delete_session`] 语义一致。危险红线同 [`delete_session`]：调用方
+/// 必须保证传入的全部连接/路径都指向**拷贝**。
+pub struct MergedDeleteSources<'a> {
+    /// HOT 连接（`None` 表示该 session 在 HOT 侧没有残留，如"仅存于
+    /// TIER-1/TIER-2"的分裂 session，Phase 5 B 块枚举器覆盖的场景）。
+    pub hot: Option<&'a Connection>,
+    /// TIER-1 `archive.db` 可写连接 + `archive-t1-*.db` 所在目录。
+    pub tier1: Option<(&'a Connection, &'a Path)>,
+    /// TIER-2 seal 文件路径列表（回收时会物理删除这些文件）。
+    pub tier2_seal_files: Vec<std::path::PathBuf>,
+}
+
+/// 一次跨层删除+回收的统计（供 ledger/日志记录）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergedDeleteReport {
+    pub session_id: String,
+    /// HOT 侧删除统计（`None` 表示未提供 HOT 连接）。
+    pub hot: Option<DeleteReport>,
+    /// TIER-1 侧删除统计（含 `entries_v2`/`entry_stages`/`tier1_locator`
+    /// 行清理；`None` 表示未提供 TIER-1 连接）。
+    pub tier1: Option<DeleteReport>,
+    /// 已从 `tier2_manifest` 清理的行数（跨全部提供的 seal 文件累计）。
+    pub tier2_manifest_row_count: i64,
+    /// 已物理删除的 TIER-2 seal 文件路径列表。
+    pub deleted_seal_files: Vec<String>,
+}
+
+/// **FR4/FR5 跨层删除四闸门流水线**：删除一个 merged/遗留 session 在
+/// HOT/TIER-1 的全部行数据 + TIER-2 seal 独立文件，回收面覆盖 Phase 4
+/// 吸收后遗留的全部三层残留。
+///
+/// 执行步骤：
+/// 1. 第三闸门（`confirmed`），未确认直接返回。
+/// 2. 第二闸门：[`crate::verify::verify_cold_unit_against_sources`]
+///    多源校验（期望集 = 三层并集），失败则返回、不删除任何一层。
+/// 3. 第四闸门：[`assert_cold_unit_durable`]，失败则返回。
+/// 4. 逐层删除：HOT（若提供）走单库事务体（[`delete_one_layer_in_transaction`]，
+///    与 [`delete_session`] 的删除语义一致）；TIER-1（若提供）走同款事务体
+///    + 额外清理 `tier1_locator` 行；TIER-2（若提供 seal 文件）逐个：
+///    a) 先清 `tier1_conn`（若提供，因为 `tier2_manifest` 表在
+///       `archive.db` 里）的 `tier2_manifest` 行，b) 再物理删除 seal
+///       文件本身（顺序：先清索引行再删文件——若中途失败，宁可留下
+///       "索引已清但文件还在"的孤儿文件，好过"文件已删但索引还指向
+///       不存在的文件"这种更危险的悬空引用）。
+///
+/// 危险红线：全部写操作只应对拷贝执行；seal 文件删除是**不可逆**物理
+/// 删除，调用方必须自行保证路径正确（本函数不做"是否为真实生产路径"
+/// 的判断）。
+pub fn delete_merged_or_legacy_session(
+    cold_unit_path: &Path,
+    sources: &MergedDeleteSources,
+    session_id: &str,
+    confirmed: bool,
+) -> Result<MergedDeleteReport, DeleteError> {
+    if !confirmed {
+        return Err(DeleteError::NotConfirmed);
+    }
+
+    let verify_sources = VerifySources {
+        hot: sources.hot,
+        tier1: sources.tier1,
+        tier2_seal_files: sources.tier2_seal_files.clone(),
+    };
+    let verify_report =
+        verify::verify_cold_unit_against_sources(cold_unit_path, &verify_sources, session_id)?;
+
+    assert_cold_unit_durable(cold_unit_path, verify_report.checked_entry_count)?;
+
+    let mut report = MergedDeleteReport {
+        session_id: session_id.to_string(),
+        ..Default::default()
+    };
+
+    if let Some(hot_conn) = sources.hot {
+        report.hot = Some(delete_one_layer_in_transaction(hot_conn, session_id)?);
+    }
+
+    if let Some((tier1_conn, _seal_dir)) = sources.tier1 {
+        let mut tier1_report = delete_one_layer_in_transaction(tier1_conn, session_id)?;
+        // TIER-1 特有的额外清理：`tier1_locator` 索引行（compact 分支的
+        // entry 已经把 heavy stage 数据搬到独立列式文件，`entry_stages`
+        // 里本来就没有该 entry 的行，删除语句是 no-op；locator 行是这类
+        // entry 唯一需要清理的索引残留）。
+        if table_exists(tier1_conn, "tier1_locator")? {
+            let locator_rows = tier1_conn.execute(
+                "DELETE FROM tier1_locator WHERE session_id = ?1",
+                [session_id],
+            )?;
+            tier1_report.deleted_entry_stage_row_count += locator_rows as i64;
+        }
+        report.tier1 = Some(tier1_report);
+    }
+
+    for seal_path in &sources.tier2_seal_files {
+        // a) 先清索引（tier2_manifest 表在 archive.db / TIER-1 连接里）。
+        if let Some((tier1_conn, _)) = sources.tier1 {
+            if table_exists(tier1_conn, "tier2_manifest")? {
+                let seal_file_name = seal_path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or_default();
+                let rows = tier1_conn.execute(
+                    "DELETE FROM tier2_manifest WHERE seal_file = ?1",
+                    [seal_file_name],
+                )?;
+                report.tier2_manifest_row_count += rows as i64;
+            }
+        }
+
+        // b) 再物理删除 seal 文件本身。删除前索引已清，即使这一步失败，
+        // 也只留下"孤儿文件"（不再被任何索引引用，可安全人工清理），
+        // 而不是"索引指向已删除文件"的悬空引用。
+        if seal_path.exists() {
+            std::fs::remove_file(seal_path).map_err(|source| DeleteError::SealFileRemoval {
+                file: seal_path.display().to_string(),
+                source,
+            })?;
+        }
+        report
+            .deleted_seal_files
+            .push(seal_path.display().to_string());
+    }
+
+    Ok(report)
+}
+
+/// 单库单 session 的级联删除+GC 事务体，删除语义与
+/// [`run_delete_transaction`]/[`DeleteReport`] 一致（HOT 与 TIER-1 共享
+/// 同一套表结构——见 `db::hot`/`db::tier1` 模块文档「共用同一份读取
+/// 逻辑」的同款设计取舍），但对 `req_msg`/`msg_blob`/`response_sessions`
+/// 三张可选表做存在性探测（跨层回收场景下 TIER-1 fixture/精简源库不一定
+/// 都有这些表，与 [`dry_run`] 对可选表的 `Option<_>` 处理同一取舍）。
+fn delete_one_layer_in_transaction(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<DeleteReport, DeleteError> {
+    for table in ["entry_stages", "req_aux"] {
+        if !table_exists(conn, table)? {
+            return Err(DeleteError::MissingTable {
+                table: static_table_name(table),
+            });
+        }
+    }
+    let has_req_msg = table_exists(conn, "req_msg")?;
+    let has_msg_blob = table_exists(conn, "msg_blob")?;
+    let has_response_sessions = table_exists(conn, "response_sessions")?;
+
+    conn.execute("BEGIN IMMEDIATE", [])?;
+    let outcome = run_delete_transaction_optional_tables(
+        conn,
+        session_id,
+        has_req_msg,
+        has_msg_blob,
+        has_response_sessions,
+    );
+    match outcome {
+        Ok(report) => {
+            conn.execute("COMMIT", [])?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(err)
+        }
+    }
+}
+
+/// [`run_delete_transaction`] 的可选表变体：`req_msg`/`msg_blob`/
+/// `response_sessions` 缺失时跳过对应步骤（供跨层回收在精简 TIER-1
+/// fixture/未启用 search_index 的源库上也能跑通）。
+fn run_delete_transaction_optional_tables(
+    conn: &Connection,
+    session_id: &str,
+    has_req_msg: bool,
+    has_msg_blob: bool,
+    has_response_sessions: bool,
+) -> Result<DeleteReport, DeleteError> {
+    let entry_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
+        stmt.query_map([session_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    if entry_ids.is_empty() {
+        return Ok(DeleteReport {
+            session_id: session_id.to_string(),
+            ..Default::default()
+        });
+    }
+
+    let placeholders = entry_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let params: Vec<&dyn rusqlite::ToSql> = entry_ids
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+
+    let deleted_entry_stage_row_count = conn.execute(
+        &format!("DELETE FROM entry_stages WHERE entry_id IN ({placeholders})"),
+        params.as_slice(),
+    )? as i64;
+
+    let deleted_req_msg_row_count = if has_req_msg {
+        conn.execute(
+            &format!("DELETE FROM req_msg WHERE req_id IN ({placeholders})"),
+            params.as_slice(),
+        )? as i64
+    } else {
+        0
+    };
+
+    let deleted_req_aux_row_count = conn.execute(
+        &format!("DELETE FROM req_aux WHERE req_id IN ({placeholders})"),
+        params.as_slice(),
+    )? as i64;
+
+    let deleted_entry_count =
+        conn.execute("DELETE FROM entries_v2 WHERE session_id = ?1", [session_id])? as i64;
+
+    let gc_msg_blob_row_count = if has_msg_blob && has_req_msg {
+        conn.execute(
+            "DELETE FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
+            [],
+        )? as i64
+    } else {
+        0
+    };
+
+    let gc_response_sessions_row_count = if has_response_sessions {
+        conn.execute(
+            "DELETE FROM response_sessions WHERE session_id = ?1",
+            [session_id],
+        )? as i64
+    } else {
+        0
+    };
+
+    Ok(DeleteReport {
+        session_id: session_id.to_string(),
+        deleted_entry_count,
+        deleted_entry_stage_row_count,
+        deleted_req_aux_row_count,
+        deleted_req_msg_row_count,
+        gc_msg_blob_row_count,
+        gc_response_sessions_row_count,
+    })
 }
 
 #[cfg(test)]
