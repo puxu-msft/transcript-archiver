@@ -58,13 +58,16 @@ pub fn extract_sse_columns(events: &[Value]) -> Vec<SseEventColumnar> {
                 .map(|s| s.to_string());
             let raw = event.get("raw").map(|raw_value| match raw_value {
                 Value::String(s) => s.clone(),
-                other => serde_json::to_string(other)
-                    .expect("serde_json::Value 序列化为字符串不应失败"),
+                other => {
+                    serde_json::to_string(other).expect("serde_json::Value 序列化为字符串不应失败")
+                }
             });
             let extra = match event {
                 Value::Object(map) => map
                     .iter()
-                    .filter(|(k, _)| k.as_str() != "offsetMs" && k.as_str() != "type" && k.as_str() != "raw")
+                    .filter(|(k, _)| {
+                        k.as_str() != "offsetMs" && k.as_str() != "type" && k.as_str() != "raw"
+                    })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
                 _ => Map::new(),

@@ -14,7 +14,9 @@
 
 use std::path::Path;
 
-use archiver::session_select::{SessionSelectConfig, enumerate_tier_only_split_sessions, select_cold_sessions};
+use archiver::session_select::{
+    SessionSelectConfig, enumerate_tier_only_split_sessions, select_cold_sessions,
+};
 use rusqlite::Connection;
 
 fn make_hot_db(dir: &Path, name: &str) -> std::path::PathBuf {
@@ -86,7 +88,13 @@ fn enumerates_session_only_present_via_tier1_locator_or_tier2_manifest() {
 
     let mut ids = enumerate_tier_only_split_sessions(&hot_path, &tier1_path).unwrap();
     ids.sort();
-    assert_eq!(ids, vec!["compacted-tier-only".to_string(), "sealed-tier-only".to_string()]);
+    assert_eq!(
+        ids,
+        vec![
+            "compacted-tier-only".to_string(),
+            "sealed-tier-only".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -112,8 +120,17 @@ fn does_not_duplicate_sessions_already_covered_by_excluded_split_session_ids() {
         "HOT 侧也有残留的 session 应由 excluded_split_session_ids 覆盖，不应被本枚举器重复纳入"
     );
 
-    let selection = select_cold_sessions(&hot_path, Some(&tier1_path), &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
-    assert!(selection.excluded_split_session_ids.contains(&"split-both-sides".to_string()));
+    let selection = select_cold_sessions(
+        &hot_path,
+        Some(&tier1_path),
+        &SessionSelectConfig { cutoff_ms: 5000 },
+    )
+    .unwrap();
+    assert!(
+        selection
+            .excluded_split_session_ids
+            .contains(&"split-both-sides".to_string())
+    );
 }
 
 #[test]

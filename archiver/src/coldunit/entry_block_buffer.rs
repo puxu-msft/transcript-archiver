@@ -57,7 +57,10 @@ impl<K> EntryBlockBuffer<K> {
 
     /// 取出当前缓冲区全部字节 + 本批次的定位列表，并清空缓冲区。
     pub fn take_buffer(&mut self) -> (Vec<u8>, Vec<(K, u64, u64)>) {
-        (std::mem::take(&mut self.buffer), std::mem::take(&mut self.batch_entries))
+        (
+            std::mem::take(&mut self.buffer),
+            std::mem::take(&mut self.batch_entries),
+        )
     }
 
     pub fn buffered_len(&self) -> usize {
@@ -74,8 +77,20 @@ mod tests {
         let mut buf: EntryBlockBuffer<String> = EntryBlockBuffer::new(1024);
         let loc1 = buf.append("e1".to_string(), b"hello");
         let loc2 = buf.append("e2".to_string(), b"world!");
-        assert_eq!(loc1, EntryLocator { offset: 0, length: 5 });
-        assert_eq!(loc2, EntryLocator { offset: 5, length: 6 });
+        assert_eq!(
+            loc1,
+            EntryLocator {
+                offset: 0,
+                length: 5
+            }
+        );
+        assert_eq!(
+            loc2,
+            EntryLocator {
+                offset: 5,
+                length: 6
+            }
+        );
 
         let (bytes, entries) = buf.take_buffer();
         assert_eq!(bytes, b"helloworld!");
@@ -102,10 +117,7 @@ mod tests {
         let (_, entries) = buf.take_buffer();
         assert_eq!(
             entries,
-            vec![
-                (("e1".to_string(), 0), 0, 3),
-                (("e1".to_string(), 1), 3, 3),
-            ]
+            vec![(("e1".to_string(), 0), 0, 3), (("e1".to_string(), 1), 3, 3),]
         );
     }
 }

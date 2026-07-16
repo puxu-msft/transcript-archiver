@@ -65,8 +65,20 @@ pub enum MergeError {
     #[error(transparent)]
     Seal(#[from] SealReadError),
 
-    #[error("同一 entry_id 在多个来源层里出现且内容不一致（entry_id={entry_id}），这违反了跨层数据不重叠的假设，须人工核实")]
+    #[error(
+        "同一 entry_id 在多个来源层里出现且内容不一致（entry_id={entry_id}），这违反了跨层数据不重叠的假设，须人工核实"
+    )]
     ConflictingDuplicateEntry { entry_id: String },
+
+    #[error(
+        "TIER-2 seal 文件（{seal_file}）里的 entry_id={entry_id} 的 session_id={actual:?} 与目标 session_id={expected} 不一致——G5 自包含约束要求冷单元只含单一 session 的数据，这类跨 session 混入必须显式报错而非静默吞掉"
+    )]
+    SealEntrySessionMismatch {
+        seal_file: String,
+        entry_id: String,
+        expected: String,
+        actual: Option<String>,
+    },
 }
 
 /// 合并输入源：HOT 连接 / TIER-1（连接 + 其 `archive-t1-*.db` 所在目录）/
@@ -117,7 +129,10 @@ impl MergeStats {
 /// 重复内容**不一致**（canonical 比较不相等），返回
 /// [`MergeError::ConflictingDuplicateEntry`]（never-swallow-errors：
 /// 内容冲突意味着数据完整性问题，不能静默用任意一份覆盖另一份）。
-pub fn collect_session_entries(session_id: &str, sources: &MergeSources) -> Result<(Vec<Entry>, MergeStats), MergeError> {
+pub fn collect_session_entries(
+    session_id: &str,
+    sources: &MergeSources,
+) -> Result<(Vec<Entry>, MergeStats), MergeError> {
     let mut merged: Vec<Entry> = Vec::new();
     let mut seen_ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut stats = MergeStats::default();
@@ -127,7 +142,9 @@ pub fn collect_session_entries(session_id: &str, sources: &MergeSources) -> Resu
         if let Some(&existing_idx) = seen_ids.get(&entry.id) {
             let existing = &merged[existing_idx];
             if !entries_content_equal(existing, &entry) {
-                return Err(MergeError::ConflictingDuplicateEntry { entry_id: entry.id.clone() });
+                return Err(MergeError::ConflictingDuplicateEntry {
+                    entry_id: entry.id.clone(),
+                });
             }
             stats.cross_tier_duplicate_count += 1;
             return Ok(());
@@ -154,10 +171,30 @@ pub fn collect_session_entries(session_id: &str, sources: &MergeSources) -> Resu
     }
 
     for seal_path in &sources.tier2_seal_files {
-        let seal_conn = Connection::open_with_flags(seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|source| MergeError::Seal(SealReadError::Sqlite(source)))?;
-        let entries = seal_reader::read_all_sealed_entries(&seal_conn, seal_path.to_str().unwrap_or_default())?;
+        let seal_conn =
+            Connection::open_with_flags(seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|source| MergeError::Seal(SealReadError::Sqlite(source)))?;
+        let entries = seal_reader::read_all_sealed_entries(
+            &seal_conn,
+            seal_path.to_str().unwrap_or_default(),
+        )?;
         for entry in entries {
+            // **2 minor 修复之一（Phase 5 收尾，G5 自包含守卫）**：TIER-2
+            // seal 文件按约定"一个文件对应一个 session"，但这只是约定、
+            // 不是数据库约束强制的不变量——append 前显式断言
+            // `entry.session_id == 目标 session_id`，不等则报错而非静默
+            // 把跨 session 的内容混进这个冷单元（冷单元一旦混入其它
+            // session 的数据，会破坏"按 session 自包含"的 G5 设计，且
+            // 静默混入极难在后续排查中被发现，never-swallow-errors
+            // 要求这里必须显式失败）。
+            if entry.session_id.as_deref() != Some(session_id) {
+                return Err(MergeError::SealEntrySessionMismatch {
+                    seal_file: seal_path.display().to_string(),
+                    entry_id: entry.id.clone(),
+                    expected: session_id.to_string(),
+                    actual: entry.session_id.clone(),
+                });
+            }
             append_entry(entry, &mut stats.tier2_count)?;
         }
     }
@@ -198,11 +235,16 @@ fn started_at_of(entry: &Entry) -> Option<i64> {
 fn entries_content_equal(a: &Entry, b: &Entry) -> bool {
     a.id == b.id
         && a.session_id == b.session_id
-        && crate::verify::canonical_eq(&serde_json::Value::Object(a.scalars.clone()), &serde_json::Value::Object(b.scalars.clone()))
+        && crate::verify::canonical_eq(
+            &serde_json::Value::Object(a.scalars.clone()),
+            &serde_json::Value::Object(b.scalars.clone()),
+        )
         && crate::verify::canonical_eq(&a.head_payload, &b.head_payload)
         && a.stages.len() == b.stages.len()
         && a.stages.iter().zip(b.stages.iter()).all(|(sa, sb)| {
-            sa.stage == sb.stage && sa.attempt_index == sb.attempt_index && crate::verify::canonical_eq(&sa.payload, &sb.payload)
+            sa.stage == sb.stage
+                && sa.attempt_index == sb.attempt_index
+                && crate::verify::canonical_eq(&sa.payload, &sb.payload)
         })
 }
 
@@ -211,7 +253,12 @@ mod tests {
     use super::*;
     use crate::db::connection::open_readonly;
 
-    fn make_hot_db(dir: &std::path::Path, filename: &str, session_id: &str, entries: &[(&str, i64, &str)]) -> std::path::PathBuf {
+    fn make_hot_db(
+        dir: &std::path::Path,
+        filename: &str,
+        session_id: &str,
+        entries: &[(&str, i64, &str)],
+    ) -> std::path::PathBuf {
         let path = dir.join(filename);
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -222,7 +269,8 @@ mod tests {
         .unwrap();
         for (id, started_at, content) in entries {
             let head = serde_json::json!({"content": content});
-            let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
+            let head_bytes =
+                zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
             conn.execute(
                 "INSERT INTO entries_v2 (id, session_id, started_at, blob_gz) VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![id, session_id, started_at, head_bytes],
@@ -240,10 +288,19 @@ mod tests {
             dir.path(),
             "archive.db",
             "sess-split",
-            &[("e1", 100, "old-1"), ("e2", 200, "old-2"), ("e3", 300, "old-3")],
+            &[
+                ("e1", 100, "old-1"),
+                ("e2", 200, "old-2"),
+                ("e3", 300, "old-3"),
+            ],
         );
         // HOT 半部：后续追加的 2 个 entry（started_at 400..500）。
-        let hot_path = make_hot_db(dir.path(), "history.db", "sess-split", &[("e4", 400, "new-4"), ("e5", 500, "new-5")]);
+        let hot_path = make_hot_db(
+            dir.path(),
+            "history.db",
+            "sess-split",
+            &[("e4", 400, "new-4"), ("e5", 500, "new-5")],
+        );
 
         let hot_conn = open_readonly(&hot_path).unwrap();
         let tier1_conn = open_readonly(&tier1_path).unwrap();
@@ -258,7 +315,11 @@ mod tests {
 
         // 合并后 entry 集合 = 两侧并集，无重无漏。
         let ids: Vec<&str> = merged.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["e1", "e2", "e3", "e4", "e5"], "合并结果应按 started_at 升序、覆盖两侧全部 entry");
+        assert_eq!(
+            ids,
+            vec!["e1", "e2", "e3", "e4", "e5"],
+            "合并结果应按 started_at 升序、覆盖两侧全部 entry"
+        );
 
         assert_eq!(stats.hot_count, 2);
         assert_eq!(stats.tier1_count, 3);
@@ -277,8 +338,18 @@ mod tests {
         use crate::ledger::SourceTier;
 
         let dir = tempfile::tempdir().unwrap();
-        let tier1_path = make_hot_db(dir.path(), "archive.db", "sess-split2", &[("e1", 100, "old-1"), ("e2", 200, "old-2")]);
-        let hot_path = make_hot_db(dir.path(), "history.db", "sess-split2", &[("e3", 300, "new-3")]);
+        let tier1_path = make_hot_db(
+            dir.path(),
+            "archive.db",
+            "sess-split2",
+            &[("e1", 100, "old-1"), ("e2", 200, "old-2")],
+        );
+        let hot_path = make_hot_db(
+            dir.path(),
+            "history.db",
+            "sess-split2",
+            &[("e3", 300, "new-3")],
+        );
 
         let hot_conn = open_readonly(&hot_path).unwrap();
         let tier1_conn = open_readonly(&tier1_path).unwrap();
@@ -291,18 +362,32 @@ mod tests {
         assert_eq!(merged.len(), 3);
 
         let cold_path = dir.path().join("cold.db");
-        let handle = write_cold_unit(&cold_path, "sess-split2", merged.clone(), SourceTier::Merged).unwrap();
+        let handle = write_cold_unit(
+            &cold_path,
+            "sess-split2",
+            merged.clone(),
+            SourceTier::Merged,
+        )
+        .unwrap();
         assert_eq!(handle.stats.entry_count, 3);
         assert_eq!(handle.stats.collisions, 0);
 
         let assembled = read_cold_unit(&cold_path).unwrap();
         assert_eq!(assembled.entries.len(), 3);
-        let assembled_ids: Vec<&str> = assembled.entries.iter().map(|e| e.entry_id.as_str()).collect();
+        let assembled_ids: Vec<&str> = assembled
+            .entries
+            .iter()
+            .map(|e| e.entry_id.as_str())
+            .collect();
         assert_eq!(assembled_ids, vec!["e1", "e2", "e3"]);
 
         // 回读语义正确：每个 entry 的 head_payload content 字段应与源一致。
         for (src, assembled_entry) in merged.iter().zip(assembled.entries.iter()) {
-            assert_eq!(src.head_payload, assembled_entry.head_payload, "entry_id={} 回读语义应正确", src.id);
+            assert_eq!(
+                src.head_payload, assembled_entry.head_payload,
+                "entry_id={} 回读语义应正确",
+                src.id
+            );
         }
     }
 
@@ -311,8 +396,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // 同一 entry_id "e1" 在 HOT 和 TIER-1 都出现，但内容不一致——
         // 这是数据完整性异常，必须显式报错。
-        let tier1_path = make_hot_db(dir.path(), "archive.db", "sess-conflict", &[("e1", 100, "version-A")]);
-        let hot_path = make_hot_db(dir.path(), "history.db", "sess-conflict", &[("e1", 100, "version-B")]);
+        let tier1_path = make_hot_db(
+            dir.path(),
+            "archive.db",
+            "sess-conflict",
+            &[("e1", 100, "version-A")],
+        );
+        let hot_path = make_hot_db(
+            dir.path(),
+            "history.db",
+            "sess-conflict",
+            &[("e1", 100, "version-B")],
+        );
 
         let hot_conn = open_readonly(&hot_path).unwrap();
         let tier1_conn = open_readonly(&tier1_path).unwrap();
@@ -323,14 +418,27 @@ mod tests {
         };
 
         let result = collect_session_entries("sess-conflict", &sources);
-        assert!(matches!(result, Err(MergeError::ConflictingDuplicateEntry { .. })));
+        assert!(matches!(
+            result,
+            Err(MergeError::ConflictingDuplicateEntry { .. })
+        ));
     }
 
     #[test]
     fn merges_all_three_tiers_hot_tier1_tier2() {
         let dir = tempfile::tempdir().unwrap();
-        let tier1_path = make_hot_db(dir.path(), "archive.db", "sess-three", &[("e2", 200, "tier1-mid")]);
-        let hot_path = make_hot_db(dir.path(), "history.db", "sess-three", &[("e3", 300, "hot-new")]);
+        let tier1_path = make_hot_db(
+            dir.path(),
+            "archive.db",
+            "sess-three",
+            &[("e2", 200, "tier1-mid")],
+        );
+        let hot_path = make_hot_db(
+            dir.path(),
+            "history.db",
+            "sess-three",
+            &[("e3", 300, "hot-new")],
+        );
 
         // TIER-2 seal 文件（v2 家族，独立 idx 列），含最老的 entry。
         let seal_path = dir.path().join("archive-t2-sess-three.db");
@@ -347,7 +455,10 @@ mod tests {
             "entryIds": ["e1"],
         });
         seal_conn
-            .execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
+            .execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
             .unwrap();
         for (name, val) in [
             ("[\"id\"]", serde_json::json!("e1")),
@@ -375,10 +486,71 @@ mod tests {
 
         let (merged, stats) = collect_session_entries("sess-three", &sources).unwrap();
         let ids: Vec<&str> = merged.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["e1", "e2", "e3"], "三层合并应按 started_at 升序覆盖全部 entry");
+        assert_eq!(
+            ids,
+            vec!["e1", "e2", "e3"],
+            "三层合并应按 started_at 升序覆盖全部 entry"
+        );
         assert_eq!(stats.hot_count, 1);
         assert_eq!(stats.tier1_count, 1);
         assert_eq!(stats.tier2_count, 1);
         assert_eq!(stats.total_count(), 3);
+    }
+
+    #[test]
+    fn tier2_entry_with_mismatched_session_id_is_rejected_not_silently_merged() {
+        // 2 minor 修复（Phase 5 收尾）：TIER-2 seal 文件按约定"一个文件
+        // 对应一个 session"，但这只是约定，不是数据库层面强制的约束——
+        // 构造一个 seal 文件，其 entryIds 里的 entry 的 sessionId 字段
+        // 与调用方传入的目标 session_id 不一致，断言 collect_session_
+        // entries 显式报错而非静默把它混进目标 session 的合并结果。
+        let dir = tempfile::tempdir().unwrap();
+        let seal_path = dir.path().join("archive-t2-sess-mismatch.db");
+        let seal_conn = Connection::open(&seal_path).unwrap();
+        seal_conn
+            .execute_batch(
+                "CREATE TABLE sealed_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 CREATE TABLE sealed_column (name TEXT PRIMARY KEY, idx BLOB NOT NULL, blob BLOB NOT NULL);",
+            )
+            .unwrap();
+        let meta = serde_json::json!({
+            "format": 2, "count": 1, "windowLog": 24,
+            "columns": ["[\"id\"]", "[\"sessionId\"]"],
+            "entryIds": ["e1"],
+        });
+        seal_conn
+            .execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
+            .unwrap();
+        for (name, val) in [
+            ("[\"id\"]", serde_json::json!("e1")),
+            // **关键**：sessionId 是 "other-session"，与下面调用
+            // collect_session_entries 传入的目标 "sess-target" 不一致。
+            ("[\"sessionId\"]", serde_json::json!("other-session")),
+        ] {
+            let ndjson = format!("{}\n", val);
+            let compressed = zstd::stream::encode_all(ndjson.as_bytes(), 3).unwrap();
+            let idx_bytes = serde_json::to_vec(&[0i64]).unwrap();
+            seal_conn
+                .execute(
+                    "INSERT INTO sealed_column (name, idx, blob) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![name, idx_bytes, compressed],
+                )
+                .unwrap();
+        }
+
+        let sources = MergeSources {
+            hot: None,
+            tier1: None,
+            tier2_seal_files: vec![seal_path],
+        };
+
+        let result = collect_session_entries("sess-target", &sources);
+        assert!(
+            matches!(result, Err(MergeError::SealEntrySessionMismatch { .. })),
+            "session_id 不匹配的 seal entry 应显式报错，实际: {result:?}"
+        );
     }
 }

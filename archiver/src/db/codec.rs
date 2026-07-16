@@ -102,8 +102,8 @@ mod tests {
 
     #[test]
     fn decompress_json_roundtrips_gzip() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use std::io::Write;
 
         let value = serde_json::json!({"legacy": true});

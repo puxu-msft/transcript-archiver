@@ -66,12 +66,18 @@ impl std::fmt::Display for SessionObservability {
             f,
             "session={} 压缩比={} 去重率={} 唯一对象数={} 碰撞数={} 耗时={}ms 内存峰值增量={}",
             self.session_id,
-            self.compression_ratio.map(|r| format!("{r:.2}x")).unwrap_or_else(|| "n/a".to_string()),
-            self.dedup_rate.map(|r| format!("{:.1}%", r * 100.0)).unwrap_or_else(|| "n/a".to_string()),
+            self.compression_ratio
+                .map(|r| format!("{r:.2}x"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            self.dedup_rate
+                .map(|r| format!("{:.1}%", r * 100.0))
+                .unwrap_or_else(|| "n/a".to_string()),
             self.unique_object_count,
             self.collisions,
             self.elapsed_ms,
-            self.vm_hwm_delta_kb.map(|kb| format!("{}KB", kb)).unwrap_or_else(|| "n/a".to_string()),
+            self.vm_hwm_delta_kb
+                .map(|kb| format!("{}KB", kb))
+                .unwrap_or_else(|| "n/a".to_string()),
         )
     }
 }
@@ -377,14 +383,19 @@ pub fn run_archive(
         // 但本次要求 `confirm` 删源），保留已有记录，后续直接从
         // `ArchivedNotDeleted` 转移到 `Deleted`，不重新写冷单元。
         let existing = ledger.get(session_id)?;
-        let already_archived_not_deleted =
-            matches!(existing.as_ref().map(|r| r.state), Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted));
+        let already_archived_not_deleted = matches!(
+            existing.as_ref().map(|r| r.state),
+            Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted)
+        );
 
         let cold_path = cold_unit_dir.join(format!("{session_id}.db"));
 
         if !already_archived_not_deleted {
             if existing.is_none() {
-                ledger.upsert(&LedgerRecord::new_archiving(session_id.clone(), SourceTier::Hot))?;
+                ledger.upsert(&LedgerRecord::new_archiving(
+                    session_id.clone(),
+                    SourceTier::Hot,
+                ))?;
             }
 
             // **D 性能修复（Phase 5）**：原实现对每个 selected session 都
@@ -404,12 +415,11 @@ pub fn run_archive(
             };
             let entry_count = entries.len();
 
-            let handle = write_cold_unit(&cold_path, session_id, entries.into_iter(), SourceTier::Hot).map_err(
-                |source| PipelineError::Write {
+            let handle = write_cold_unit(&cold_path, session_id, entries, SourceTier::Hot)
+                .map_err(|source| PipelineError::Write {
                     session_id: session_id.clone(),
                     source,
-                },
-            )?;
+                })?;
 
             let elapsed = start.elapsed();
             let after_hwm = read_vm_hwm_kb();
@@ -504,7 +514,14 @@ pub fn run_resume(
     // 一个足够大的 cutoff（当前时间）确保候选集包含所有已冷却过的
     // session，包括 ledger 里记录的中间态 session。
     let cutoff_ms = now_unix_ms();
-    run_archive(hot_db, tier1_db, cutoff_ms, cold_unit_dir, confirm, ledger_db)
+    run_archive(
+        hot_db,
+        tier1_db,
+        cutoff_ms,
+        cold_unit_dir,
+        confirm,
+        ledger_db,
+    )
 }
 
 #[cfg(test)]

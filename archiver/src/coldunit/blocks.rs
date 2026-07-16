@@ -108,7 +108,10 @@ impl KindBuffer {
     /// 取出当前缓冲区全部字节 + 本批次的哈希定位列表（用于 flush 落盘），
     /// 并清空缓冲区。
     pub fn take_buffer(&mut self) -> (Vec<u8>, Vec<(ContentHash, u64, u64)>) {
-        (std::mem::take(&mut self.buffer), std::mem::take(&mut self.batch_hashes))
+        (
+            std::mem::take(&mut self.buffer),
+            std::mem::take(&mut self.batch_hashes),
+        )
     }
 
     pub fn buffered_len(&self) -> usize {
@@ -165,7 +168,11 @@ impl BlockBuffers {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectLocation {
     Flushed(BlockLocator),
-    Buffered { kind: UnitKind, offset: u64, length: u64 },
+    Buffered {
+        kind: UnitKind,
+        offset: u64,
+        length: u64,
+    },
 }
 
 /// object pool 的去重表：`hash -> (obj_id, ObjectLocation)`。
@@ -212,7 +219,8 @@ impl DedupTable {
     pub fn mark_flushed(&mut self, hash: &ContentHash, locator: BlockLocator) {
         if let Some((obj_id, _)) = self.locations.get(hash) {
             let obj_id = *obj_id;
-            self.locations.insert(*hash, (obj_id, ObjectLocation::Flushed(locator)));
+            self.locations
+                .insert(*hash, (obj_id, ObjectLocation::Flushed(locator)));
         }
     }
 
@@ -278,7 +286,9 @@ mod tests {
     #[test]
     fn block_buffers_tracks_multiple_kinds_independently() {
         let mut buffers = BlockBuffers::new(10);
-        buffers.buffer_mut(UnitKind::Message).append([1u8; 32], b"12345678901"); // 11 bytes >= 10
+        buffers
+            .buffer_mut(UnitKind::Message)
+            .append([1u8; 32], b"12345678901"); // 11 bytes >= 10
         buffers.buffer_mut(UnitKind::Tool).append([2u8; 32], b"abc"); // 3 bytes < 10
 
         let ready = buffers.kinds_ready_to_flush();
@@ -322,8 +332,22 @@ mod tests {
     #[test]
     fn dedup_table_assigns_incrementing_obj_ids() {
         let mut table = DedupTable::new();
-        let id1 = table.insert_new([1u8; 32], ObjectLocation::Buffered { kind: UnitKind::Message, offset: 0, length: 1 });
-        let id2 = table.insert_new([2u8; 32], ObjectLocation::Buffered { kind: UnitKind::Message, offset: 1, length: 1 });
+        let id1 = table.insert_new(
+            [1u8; 32],
+            ObjectLocation::Buffered {
+                kind: UnitKind::Message,
+                offset: 0,
+                length: 1,
+            },
+        );
+        let id2 = table.insert_new(
+            [2u8; 32],
+            ObjectLocation::Buffered {
+                kind: UnitKind::Message,
+                offset: 1,
+                length: 1,
+            },
+        );
         assert_eq!(id1, 1);
         assert_eq!(id2, 2);
     }

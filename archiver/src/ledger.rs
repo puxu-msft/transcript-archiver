@@ -300,7 +300,11 @@ impl LedgerStore {
     /// 调用，若已完成则跳过（不重复写/不重复删）。状态机是线性单向的
     /// （`Archiving < ArchivedNotDeleted < Deleted`），"已完成到或超过"
     /// 用状态在这条线上的序号比较实现。
-    pub fn has_reached(&self, session_id: &str, target_state: LedgerState) -> Result<bool, LedgerError> {
+    pub fn has_reached(
+        &self,
+        session_id: &str,
+        target_state: LedgerState,
+    ) -> Result<bool, LedgerError> {
         match self.get(session_id)? {
             Some(record) => Ok(state_rank(record.state) >= state_rank(target_state)),
             None => Ok(false),
@@ -365,7 +369,9 @@ mod tests {
         let mut record = LedgerRecord::new_archiving("s1".to_string(), SourceTier::Hot);
         assert_eq!(record.state, LedgerState::Archiving);
 
-        record.transition_to(LedgerState::ArchivedNotDeleted).unwrap();
+        record
+            .transition_to(LedgerState::ArchivedNotDeleted)
+            .unwrap();
         assert_eq!(record.state, LedgerState::ArchivedNotDeleted);
 
         record.transition_to(LedgerState::Deleted).unwrap();
@@ -376,14 +382,19 @@ mod tests {
     fn illegal_transition_archiving_to_deleted_is_rejected() {
         let mut record = LedgerRecord::new_archiving("s1".to_string(), SourceTier::Hot);
         let result = record.transition_to(LedgerState::Deleted);
-        assert!(result.is_err(), "不能跳过 ArchivedNotDeleted 直接进入 Deleted");
+        assert!(
+            result.is_err(),
+            "不能跳过 ArchivedNotDeleted 直接进入 Deleted"
+        );
         assert_eq!(record.state, LedgerState::Archiving, "非法转移不应改变状态");
     }
 
     #[test]
     fn illegal_backward_transition_is_rejected() {
         let mut record = LedgerRecord::new_archiving("s1".to_string(), SourceTier::Hot);
-        record.transition_to(LedgerState::ArchivedNotDeleted).unwrap();
+        record
+            .transition_to(LedgerState::ArchivedNotDeleted)
+            .unwrap();
         record.transition_to(LedgerState::Deleted).unwrap();
         let result = record.transition_to(LedgerState::Archiving);
         assert!(result.is_err(), "不能从 Deleted 倒退回 Archiving");
@@ -470,12 +481,20 @@ mod tests {
         let record = LedgerRecord::new_archiving("s1".to_string(), SourceTier::Hot);
         store.upsert(&record).unwrap();
         assert!(store.has_reached("s1", LedgerState::Archiving).unwrap());
-        assert!(!store.has_reached("s1", LedgerState::ArchivedNotDeleted).unwrap());
+        assert!(
+            !store
+                .has_reached("s1", LedgerState::ArchivedNotDeleted)
+                .unwrap()
+        );
 
         store
             .transition_to("s1", LedgerState::ArchivedNotDeleted, |_| {})
             .unwrap();
-        assert!(store.has_reached("s1", LedgerState::ArchivedNotDeleted).unwrap());
+        assert!(
+            store
+                .has_reached("s1", LedgerState::ArchivedNotDeleted)
+                .unwrap()
+        );
         assert!(!store.has_reached("s1", LedgerState::Deleted).unwrap());
     }
 
@@ -483,10 +502,16 @@ mod tests {
     fn store_list_by_state_and_list_all() {
         let store = LedgerStore::open_in_memory().unwrap();
         store
-            .upsert(&LedgerRecord::new_archiving("s1".to_string(), SourceTier::Hot))
+            .upsert(&LedgerRecord::new_archiving(
+                "s1".to_string(),
+                SourceTier::Hot,
+            ))
             .unwrap();
         store
-            .upsert(&LedgerRecord::new_archiving("s2".to_string(), SourceTier::Hot))
+            .upsert(&LedgerRecord::new_archiving(
+                "s2".to_string(),
+                SourceTier::Hot,
+            ))
             .unwrap();
         store
             .transition_to("s2", LedgerState::ArchivedNotDeleted, |_| {})
@@ -499,7 +524,9 @@ mod tests {
         assert_eq!(archiving.len(), 1);
         assert_eq!(archiving[0].session_id, "s1");
 
-        let archived_not_deleted = store.list_by_state(LedgerState::ArchivedNotDeleted).unwrap();
+        let archived_not_deleted = store
+            .list_by_state(LedgerState::ArchivedNotDeleted)
+            .unwrap();
         assert_eq!(archived_not_deleted.len(), 1);
         assert_eq!(archived_not_deleted[0].session_id, "s2");
     }
@@ -511,7 +538,10 @@ mod tests {
         {
             let store = LedgerStore::open(&path).unwrap();
             store
-                .upsert(&LedgerRecord::new_archiving("s1".to_string(), SourceTier::Hot))
+                .upsert(&LedgerRecord::new_archiving(
+                    "s1".to_string(),
+                    SourceTier::Hot,
+                ))
                 .unwrap();
         }
         // 重新打开同一文件，记录应仍在（真正落盘，而非内存态）。

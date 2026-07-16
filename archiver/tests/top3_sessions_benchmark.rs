@@ -29,11 +29,7 @@ use archiver::ledger::SourceTier;
 /// 断言。
 fn real_history_db_path() -> Option<PathBuf> {
     let path = dirs_home().join(".local/share/copilot-api/history.db");
-    if path.exists() {
-        Some(path)
-    } else {
-        None
-    }
+    if path.exists() { Some(path) } else { None }
 }
 
 fn dirs_home() -> PathBuf {
@@ -84,7 +80,9 @@ fn top3_sessions_compression_ratio_and_ac5_benchmark() {
         };
 
         if session_entry_ids.is_empty() {
-            println!("跳过 session {short_id}（{full_session_id}）：本机 history.db 未找到该 session（可能已被归档/删除）");
+            println!(
+                "跳过 session {short_id}（{full_session_id}）：本机 history.db 未找到该 session（可能已被归档/删除）"
+            );
             continue;
         }
 
@@ -104,9 +102,9 @@ fn top3_sessions_compression_ratio_and_ac5_benchmark() {
         // 近似平方增长，实测把基准进程 RSS 顶到 8GB+ 并触发 OOM——这正是
         // NFR2/R2「历史多次 OOM」的同一类根因，已在 writer.rs 修复接口
         // 签名并在此处改为流式调用。
-        let entries_iter = session_entry_ids
-            .iter()
-            .map(|id| read_entry(&conn, id).unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}")));
+        let entries_iter = session_entry_ids.iter().map(|id| {
+            read_entry(&conn, id).unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
+        });
 
         let cold_path = dir.path().join(format!("{short_id}.db"));
         let handle = write_cold_unit(&cold_path, full_session_id, entries_iter, SourceTier::Hot)
@@ -127,7 +125,8 @@ fn top3_sessions_compression_ratio_and_ac5_benchmark() {
             )
             .unwrap();
 
-        let compression_ratio_vs_disk = real_disk_bytes as f64 / handle.stats.cold_unit_bytes as f64;
+        let compression_ratio_vs_disk =
+            real_disk_bytes as f64 / handle.stats.cold_unit_bytes as f64;
         let compression_ratio_vs_logical = handle.stats.compression_ratio().unwrap_or(0.0);
 
         println!(
@@ -142,10 +141,17 @@ fn top3_sessions_compression_ratio_and_ac5_benchmark() {
             "  压缩比(冷单元 vs 现状磁盘占用): {compression_ratio_vs_disk:.2}x, 压缩比(冷单元 vs 解压后逻辑字节): {compression_ratio_vs_logical:.2}x"
         );
         if let (Some(b), Some(a)) = (baseline_hwm, after_hwm) {
-            println!("  VmHWM: baseline={b}KB after={a}KB delta={}KB (~{:.2}MB)", a.saturating_sub(b), a.saturating_sub(b) as f64 / 1024.0);
+            println!(
+                "  VmHWM: baseline={b}KB after={a}KB delta={}KB (~{:.2}MB)",
+                a.saturating_sub(b),
+                a.saturating_sub(b) as f64 / 1024.0
+            );
         }
 
-        assert_eq!(handle.stats.collisions, 0, "session {short_id} 碰撞数应为 0（NFR1）");
+        assert_eq!(
+            handle.stats.collisions, 0,
+            "session {short_id} 碰撞数应为 0（NFR1）"
+        );
         assert!(
             elapsed.as_secs() < 300,
             "session {short_id} 耗时 {elapsed:?} 超出 AC5 的 5 分钟上限"
@@ -201,8 +207,12 @@ fn block_threshold_sensitivity_sweep() {
     // 有界，这正是 NFR2 要求的核心权衡）。
     for threshold_mb in [4usize, 8, 16] {
         let path = dir.path().join(format!("thresh_{threshold_mb}mb.db"));
-        let mut writer =
-            SessionWriter::create_with_threshold(&path, full_session_id, threshold_mb * 1024 * 1024).unwrap();
+        let mut writer = SessionWriter::create_with_threshold(
+            &path,
+            full_session_id,
+            threshold_mb * 1024 * 1024,
+        )
+        .unwrap();
         for entry_id in &session_entry_ids {
             let entry = read_entry(&conn, entry_id).unwrap();
             writer.write_entry(&entry, SourceTier::Hot).unwrap();

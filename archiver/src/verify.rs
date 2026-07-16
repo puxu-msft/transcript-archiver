@@ -213,9 +213,7 @@ pub enum VerifyError {
     )]
     EntryNotFoundInAnySource { entry_id: String },
 
-    #[error(
-        "TIER-2 seal 文件打开失败（entry_id={entry_id}, seal_file={seal_file}）: {source}"
-    )]
+    #[error("TIER-2 seal 文件打开失败（entry_id={entry_id}, seal_file={seal_file}）: {source}")]
     SealFileOpen {
         entry_id: String,
         seal_file: String,
@@ -451,15 +449,13 @@ fn read_entry_from_any_source(
     }
 
     for seal_path in &sources.tier2_seal_files {
-        let seal_conn = Connection::open_with_flags(
-            seal_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|source| VerifyError::SealFileOpen {
-            entry_id: entry_id.to_string(),
-            seal_file: seal_path.display().to_string(),
-            source,
-        })?;
+        let seal_conn =
+            Connection::open_with_flags(seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|source| VerifyError::SealFileOpen {
+                    entry_id: entry_id.to_string(),
+                    seal_file: seal_path.display().to_string(),
+                    source,
+                })?;
         let path_str = seal_path.to_str().unwrap_or_default();
         let entry_ids = seal_reader::read_v2_entry_ids(&seal_conn, path_str).map_err(|source| {
             VerifyError::SealEntryRead {

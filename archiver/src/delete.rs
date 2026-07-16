@@ -545,14 +545,7 @@ pub struct MergedDeleteReport {
 /// 2. 第二闸门：[`crate::verify::verify_cold_unit_against_sources`]
 ///    多源校验（期望集 = 三层并集），失败则返回、不删除任何一层。
 /// 3. 第四闸门：[`assert_cold_unit_durable`]，失败则返回。
-/// 4. 逐层删除：HOT（若提供）走单库事务体（[`delete_one_layer_in_transaction`]，
-///    与 [`delete_session`] 的删除语义一致）；TIER-1（若提供）走同款事务体
-///    + 额外清理 `tier1_locator` 行；TIER-2（若提供 seal 文件）逐个：
-///    a) 先清 `tier1_conn`（若提供，因为 `tier2_manifest` 表在
-///       `archive.db` 里）的 `tier2_manifest` 行，b) 再物理删除 seal
-///       文件本身（顺序：先清索引行再删文件——若中途失败，宁可留下
-///       "索引已清但文件还在"的孤儿文件，好过"文件已删但索引还指向
-///       不存在的文件"这种更危险的悬空引用）。
+/// 4. 逐层删除：HOT（若提供）走单库事务体（[`delete_one_layer_in_transaction`]，与 [`delete_session`] 的删除语义一致）；TIER-1（若提供）走同款事务体 + 额外清理 `tier1_locator` 行；TIER-2（若提供 seal 文件）逐个先清 `tier1_conn`（若提供，因为 `tier2_manifest` 表在 `archive.db` 里）的 `tier2_manifest` 行，再物理删除 seal 文件本身（顺序：先清索引行再删文件——若中途失败，宁可留下"索引已清但文件还在"的孤儿文件，好过"文件已删但索引还指向不存在的文件"这种更危险的悬空引用）。
 ///
 /// 危险红线：全部写操作只应对拷贝执行；seal 文件删除是**不可逆**物理
 /// 删除，调用方必须自行保证路径正确（本函数不做"是否为真实生产路径"
@@ -604,18 +597,18 @@ pub fn delete_merged_or_legacy_session(
 
     for seal_path in &sources.tier2_seal_files {
         // a) 先清索引（tier2_manifest 表在 archive.db / TIER-1 连接里）。
-        if let Some((tier1_conn, _)) = sources.tier1 {
-            if table_exists(tier1_conn, "tier2_manifest")? {
-                let seal_file_name = seal_path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or_default();
-                let rows = tier1_conn.execute(
-                    "DELETE FROM tier2_manifest WHERE seal_file = ?1",
-                    [seal_file_name],
-                )?;
-                report.tier2_manifest_row_count += rows as i64;
-            }
+        if let Some((tier1_conn, _)) = sources.tier1
+            && table_exists(tier1_conn, "tier2_manifest")?
+        {
+            let seal_file_name = seal_path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_default();
+            let rows = tier1_conn.execute(
+                "DELETE FROM tier2_manifest WHERE seal_file = ?1",
+                [seal_file_name],
+            )?;
+            report.tier2_manifest_row_count += rows as i64;
         }
 
         // b) 再物理删除 seal 文件本身。删除前索引已清，即使这一步失败，

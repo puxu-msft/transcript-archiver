@@ -31,7 +31,8 @@ fn make_compacted_tier1_db(dir: &std::path::Path) -> std::path::PathBuf {
     let session_id = "sess-compacted";
     for (i, entry_id) in ["e0", "e1"].iter().enumerate() {
         let head = serde_json::json!({"meta_only": true, "seq": i});
-        let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
+        let head_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, blob_gz) VALUES (?1, ?2, ?3)",
             rusqlite::params![entry_id, session_id, head_bytes],
@@ -60,7 +61,10 @@ fn make_compacted_tier1_db(dir: &std::path::Path) -> std::path::PathBuf {
         "entryIds": ["e0", "e1"],
     });
     seal_conn
-        .execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
+        .execute(
+            "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+            [meta.to_string()],
+        )
         .unwrap();
 
     let id_vals = [serde_json::json!("e0"), serde_json::json!("e1")];
@@ -98,7 +102,9 @@ fn locator_hit_forwards_to_correct_archive_t1_seal_file() {
     let path = make_compacted_tier1_db(dir.path());
     let conn = open_readonly(&path).unwrap();
 
-    let locator = lookup_locator(&conn, "e0").unwrap().expect("e0 应命中 tier1_locator");
+    let locator = lookup_locator(&conn, "e0")
+        .unwrap()
+        .expect("e0 应命中 tier1_locator");
     assert_eq!(locator.session_id, "sess-compacted");
     assert_eq!(locator.seal_file, "archive-t1-sess-compacted.db");
     assert_eq!(locator.index_in_session, 0);
@@ -106,7 +112,11 @@ fn locator_hit_forwards_to_correct_archive_t1_seal_file() {
     let entry0 = read_tier1_entry(&conn, dir.path(), "e0").unwrap();
     assert_eq!(entry0.id, "e0");
     assert_eq!(entry0.session_id.as_deref(), Some("sess-compacted"));
-    let client_request = entry0.stages.iter().find(|s| s.stage == "client_request").unwrap();
+    let client_request = entry0
+        .stages
+        .iter()
+        .find(|s| s.stage == "client_request")
+        .unwrap();
     assert_eq!(
         client_request.payload["messages"][0]["content"],
         serde_json::json!("hi-e0")
@@ -114,7 +124,11 @@ fn locator_hit_forwards_to_correct_archive_t1_seal_file() {
 
     let entry1 = read_tier1_entry(&conn, dir.path(), "e1").unwrap();
     assert_eq!(entry1.id, "e1");
-    let client_request1 = entry1.stages.iter().find(|s| s.stage == "client_request").unwrap();
+    let client_request1 = entry1
+        .stages
+        .iter()
+        .find(|s| s.stage == "client_request")
+        .unwrap();
     assert_eq!(
         client_request1.payload["messages"][0]["content"],
         serde_json::json!("hi-e1")
@@ -147,5 +161,8 @@ fn missing_seal_file_produces_explicit_error_not_panic() {
 
     let conn = open_readonly(&path).unwrap();
     let result = read_tier1_entry(&conn, dir.path(), "e0");
-    assert!(result.is_err(), "目标 seal 文件不存在应显式报错，而非 panic 或静默返回");
+    assert!(
+        result.is_err(),
+        "目标 seal 文件不存在应显式报错，而非 panic 或静默返回"
+    );
 }

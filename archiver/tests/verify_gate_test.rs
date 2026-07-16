@@ -50,7 +50,7 @@ fn verify_gate_rejects_tampered_cold_unit_and_source_stays_intact() {
     write_cold_unit(
         &cold_path,
         &session_id,
-        session_entries.into_iter(),
+        session_entries,
         SourceTier::Hot,
     )
     .unwrap();

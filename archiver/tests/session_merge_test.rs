@@ -17,7 +17,7 @@ use archiver::coldunit::reader::read_cold_unit;
 use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::connection::open_readonly;
 use archiver::ledger::SourceTier;
-use archiver::merge::{collect_session_entries, MergeSources};
+use archiver::merge::{MergeSources, collect_session_entries};
 use rusqlite::Connection;
 
 const SESSION_ID: &str = "sess-3way-split";
@@ -39,7 +39,8 @@ fn make_entries_v2_db(
     )
     .unwrap();
     for (id, started_at, head) in entries {
-        let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(head).unwrap()[..], 3).unwrap();
+        let head_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(head).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, started_at, blob_gz) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![id, SESSION_ID, started_at, head_bytes],
@@ -51,7 +52,11 @@ fn make_entries_v2_db(
 
 /// 构造一份 v2 家族 TIER-2 seal 文件，含指定的 entry（id/sessionId/
 /// startedAt/clientRequest.messages 四列）。
-fn make_tier2_seal_db(dir: &std::path::Path, filename: &str, entries: &[(&str, i64, serde_json::Value)]) -> std::path::PathBuf {
+fn make_tier2_seal_db(
+    dir: &std::path::Path,
+    filename: &str,
+    entries: &[(&str, i64, serde_json::Value)],
+) -> std::path::PathBuf {
     let path = dir.join(filename);
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -65,8 +70,11 @@ fn make_tier2_seal_db(dir: &std::path::Path, filename: &str, entries: &[(&str, i
         "columns": ["[\"id\"]", "[\"sessionId\"]", "[\"startedAt\"]", "[\"clientRequest\",\"messages\"]"],
         "entryIds": entry_ids,
     });
-    conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-        .unwrap();
+    conn.execute(
+        "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+        [meta.to_string()],
+    )
+    .unwrap();
 
     let idx: Vec<i64> = (0..entries.len() as i64).collect();
     let insert_column = |name: &str, vals: Vec<serde_json::Value>| {
@@ -84,20 +92,36 @@ fn make_tier2_seal_db(dir: &std::path::Path, filename: &str, entries: &[(&str, i
         .unwrap();
     };
 
-    insert_column("[\"id\"]", entries.iter().map(|(id, _, _)| serde_json::json!(id)).collect());
+    insert_column(
+        "[\"id\"]",
+        entries
+            .iter()
+            .map(|(id, _, _)| serde_json::json!(id))
+            .collect(),
+    );
     insert_column(
         "[\"sessionId\"]",
-        entries.iter().map(|_| serde_json::json!(SESSION_ID)).collect(),
+        entries
+            .iter()
+            .map(|_| serde_json::json!(SESSION_ID))
+            .collect(),
     );
     insert_column(
         "[\"startedAt\"]",
-        entries.iter().map(|(_, started_at, _)| serde_json::json!(started_at)).collect(),
+        entries
+            .iter()
+            .map(|(_, started_at, _)| serde_json::json!(started_at))
+            .collect(),
     );
     insert_column(
         "[\"clientRequest\",\"messages\"]",
         entries
             .iter()
-            .map(|(_, _, head)| head.get("messages").cloned().unwrap_or(serde_json::Value::Null))
+            .map(|(_, _, head)| {
+                head.get("messages")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            })
             .collect(),
     );
 
@@ -112,16 +136,25 @@ fn merged_entry_set_equals_union_of_three_tiers_no_duplicates_no_missing() {
     let tier2_path = make_tier2_seal_db(
         dir.path(),
         "archive-t2-sess.db",
-        &[("e1", 100, serde_json::json!({"messages": [{"role": "user", "content": "tier2-only-msg"}]}))],
+        &[(
+            "e1",
+            100,
+            serde_json::json!({"messages": [{"role": "user", "content": "tier2-only-msg"}]}),
+        )],
     );
 
     // TIER-1（中间）：e2，含一条与 HOT e3 完全相同的消息（用于验证跨层
     // 去重折叠，见下方 collapses_cross_tier_duplicate_content 测试）。
-    let shared_message = serde_json::json!([{"role": "system", "content": "SHARED_ACROSS_HOT_AND_TIER1"}]);
+    let shared_message =
+        serde_json::json!([{"role": "system", "content": "SHARED_ACROSS_HOT_AND_TIER1"}]);
     let tier1_path = make_entries_v2_db(
         dir.path(),
         "archive.db",
-        &[("e2", 200, serde_json::json!({"messages": shared_message.clone()}))],
+        &[(
+            "e2",
+            200,
+            serde_json::json!({"messages": shared_message.clone()}),
+        )],
     );
 
     // HOT（最新）：e3（与 e2 共享消息内容）+ e4（独有）。
@@ -130,7 +163,11 @@ fn merged_entry_set_equals_union_of_three_tiers_no_duplicates_no_missing() {
         "history.db",
         &[
             ("e3", 300, serde_json::json!({"messages": shared_message})),
-            ("e4", 400, serde_json::json!({"messages": [{"role": "user", "content": "hot-only-msg"}]})),
+            (
+                "e4",
+                400,
+                serde_json::json!({"messages": [{"role": "user", "content": "hot-only-msg"}]}),
+            ),
         ],
     );
 
@@ -145,7 +182,11 @@ fn merged_entry_set_equals_union_of_three_tiers_no_duplicates_no_missing() {
     let (merged, stats) = collect_session_entries(SESSION_ID, &sources).unwrap();
 
     let ids: Vec<&str> = merged.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, vec!["e1", "e2", "e3", "e4"], "合并后 entry 集合应为三层并集，按 started_at 升序，无重无漏");
+    assert_eq!(
+        ids,
+        vec!["e1", "e2", "e3", "e4"],
+        "合并后 entry 集合应为三层并集，按 started_at 升序，无重无漏"
+    );
     assert_eq!(stats.hot_count, 2);
     assert_eq!(stats.tier1_count, 1);
     assert_eq!(stats.tier2_count, 1);
@@ -168,9 +209,21 @@ fn merge_then_dedup_collapses_content_shared_across_hot_and_tier1() {
     // message），而不是像"先分别去重再拼接"那样两组一样多。
     let dir = tempfile::tempdir().unwrap();
 
-    let build_and_merge = |dir: &std::path::Path, label: &str, e1_msg: serde_json::Value, e2_msg: serde_json::Value| -> usize {
-        let tier1_path = make_entries_v2_db(dir, &format!("archive_{label}.db"), &[("e1", 100, serde_json::json!({"messages": e1_msg}))]);
-        let hot_path = make_entries_v2_db(dir, &format!("history_{label}.db"), &[("e2", 200, serde_json::json!({"messages": e2_msg}))]);
+    let build_and_merge = |dir: &std::path::Path,
+                           label: &str,
+                           e1_msg: serde_json::Value,
+                           e2_msg: serde_json::Value|
+     -> usize {
+        let tier1_path = make_entries_v2_db(
+            dir,
+            &format!("archive_{label}.db"),
+            &[("e1", 100, serde_json::json!({"messages": e1_msg}))],
+        );
+        let hot_path = make_entries_v2_db(
+            dir,
+            &format!("history_{label}.db"),
+            &[("e2", 200, serde_json::json!({"messages": e2_msg}))],
+        );
 
         let hot_conn = open_readonly(&hot_path).unwrap();
         let tier1_conn = open_readonly(&tier1_path).unwrap();
@@ -188,12 +241,19 @@ fn merge_then_dedup_collapses_content_shared_across_hot_and_tier1() {
         handle.stats.unique_object_count
     };
 
-    let shared_message = serde_json::json!([{"role": "system", "content": "CROSS_TIER_DEDUP_PROBE_UNIQUE_MARKER"}]);
-    let unique_count_shared = build_and_merge(dir.path(), "shared", shared_message.clone(), shared_message);
+    let shared_message =
+        serde_json::json!([{"role": "system", "content": "CROSS_TIER_DEDUP_PROBE_UNIQUE_MARKER"}]);
+    let unique_count_shared =
+        build_and_merge(dir.path(), "shared", shared_message.clone(), shared_message);
 
     let distinct_message_a = serde_json::json!([{"role": "system", "content": "DISTINCT_A"}]);
     let distinct_message_b = serde_json::json!([{"role": "system", "content": "DISTINCT_B"}]);
-    let unique_count_distinct = build_and_merge(dir.path(), "distinct", distinct_message_a, distinct_message_b);
+    let unique_count_distinct = build_and_merge(
+        dir.path(),
+        "distinct",
+        distinct_message_a,
+        distinct_message_b,
+    );
 
     assert!(
         unique_count_shared < unique_count_distinct,
@@ -211,17 +271,29 @@ fn round_trip_semantics_correct_after_merge_and_cold_unit_write() {
     let tier2_path = make_tier2_seal_db(
         dir.path(),
         "archive-t2-sess.db",
-        &[("e1", 100, serde_json::json!({"messages": [{"role": "user", "content": "content-e1"}]}))],
+        &[(
+            "e1",
+            100,
+            serde_json::json!({"messages": [{"role": "user", "content": "content-e1"}]}),
+        )],
     );
     let tier1_path = make_entries_v2_db(
         dir.path(),
         "archive.db",
-        &[("e2", 200, serde_json::json!({"messages": [{"role": "user", "content": "content-e2"}]}))],
+        &[(
+            "e2",
+            200,
+            serde_json::json!({"messages": [{"role": "user", "content": "content-e2"}]}),
+        )],
     );
     let hot_path = make_entries_v2_db(
         dir.path(),
         "history.db",
-        &[("e3", 300, serde_json::json!({"messages": [{"role": "user", "content": "content-e3"}]}))],
+        &[(
+            "e3",
+            300,
+            serde_json::json!({"messages": [{"role": "user", "content": "content-e3"}]}),
+        )],
     );
 
     let hot_conn = open_readonly(&hot_path).unwrap();
@@ -247,12 +319,25 @@ fn round_trip_semantics_correct_after_merge_and_cold_unit_write() {
     let by_id = |id: &str| assembled.entries.iter().find(|e| e.entry_id == id).unwrap();
 
     let e1 = by_id("e1");
-    let e1_messages = e1.stages.iter().find(|s| s.stage == "client_request").unwrap();
-    assert_eq!(e1_messages.payload["messages"][0]["content"], serde_json::json!("content-e1"));
+    let e1_messages = e1
+        .stages
+        .iter()
+        .find(|s| s.stage == "client_request")
+        .unwrap();
+    assert_eq!(
+        e1_messages.payload["messages"][0]["content"],
+        serde_json::json!("content-e1")
+    );
 
     let e2 = by_id("e2");
-    assert_eq!(e2.head_payload["messages"][0]["content"], serde_json::json!("content-e2"));
+    assert_eq!(
+        e2.head_payload["messages"][0]["content"],
+        serde_json::json!("content-e2")
+    );
 
     let e3 = by_id("e3");
-    assert_eq!(e3.head_payload["messages"][0]["content"], serde_json::json!("content-e3"));
+    assert_eq!(
+        e3.head_payload["messages"][0]["content"],
+        serde_json::json!("content-e3")
+    );
 }

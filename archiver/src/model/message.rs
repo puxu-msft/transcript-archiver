@@ -68,7 +68,14 @@ impl UnitKind {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    /// 从 [`Self::as_str`] 产出的稳定字符串反解析回 `UnitKind`。
+    ///
+    /// **命名说明（clippy `should_implement_trait` 修复）**：刻意不叫
+    /// `from_str`——那个名字容易被误认为实现了 `std::str::FromStr` trait
+    /// （签名 `fn from_str(s: &str) -> Result<Self, Self::Err>`，本函数
+    /// 返回 `Option` 而非 `Result`，语义不完全对应，若真按 `FromStr`
+    /// 实现还需要额外定义一个 `Err` 类型，对这个内部小工具函数没必要）。
+    pub fn parse_str(s: &str) -> Option<Self> {
         Some(match s {
             "message" => UnitKind::Message,
             "tool" => UnitKind::Tool,
@@ -180,32 +187,32 @@ fn extract_units_inner(
                     skeleton.insert(key.clone(), stripped_child);
                     continue;
                 }
-                if key == "sseEvents" {
-                    if let Value::Array(arr) = v {
-                        let prev_len = push_pointer_segment(pointer, key);
-                        sse_occurrences.push(SseOccurrence {
-                            pointer: pointer.clone(),
-                            events: arr.clone(),
-                        });
-                        pointer.truncate(prev_len);
-                        skeleton.insert(key.clone(), serde_json::json!({"$sse": arr.len()}));
-                        continue;
-                    }
+                if key == "sseEvents"
+                    && let Value::Array(arr) = v
+                {
+                    let prev_len = push_pointer_segment(pointer, key);
+                    sse_occurrences.push(SseOccurrence {
+                        pointer: pointer.clone(),
+                        events: arr.clone(),
+                    });
+                    pointer.truncate(prev_len);
+                    skeleton.insert(key.clone(), serde_json::json!({"$sse": arr.len()}));
+                    continue;
                 }
-                if key == "headers" {
-                    if let Value::Object(_) = v {
-                        let prev_len = push_pointer_segment(pointer, key);
-                        let array_key = pointer.clone();
-                        pointer.truncate(prev_len);
-                        units.push(ExtractedUnit {
-                            kind: UnitKind::Headers,
-                            array_key,
-                            ref_index: 0,
-                            value: v.clone(),
-                        });
-                        skeleton.insert(key.clone(), Value::String("$headers".to_string()));
-                        continue;
-                    }
+                if key == "headers"
+                    && let Value::Object(_) = v
+                {
+                    let prev_len = push_pointer_segment(pointer, key);
+                    let array_key = pointer.clone();
+                    pointer.truncate(prev_len);
+                    units.push(ExtractedUnit {
+                        kind: UnitKind::Headers,
+                        array_key,
+                        ref_index: 0,
+                        value: v.clone(),
+                    });
+                    skeleton.insert(key.clone(), Value::String("$headers".to_string()));
+                    continue;
                 }
                 let prev_len = push_pointer_segment(pointer, key);
                 let stripped_child = extract_units_inner(v, pointer, units, sse_occurrences);
@@ -250,30 +257,35 @@ fn rebuild_inner(
             // `$units`/`$sse` 标记：整个 object 就是一个标记本身。
             if let Some(Value::Number(n)) = map.get("$units") {
                 let _count = n.as_u64().unwrap_or(0);
-                let units = units_by_key.get(pointer.as_str()).cloned().unwrap_or_default();
+                let units = units_by_key
+                    .get(pointer.as_str())
+                    .cloned()
+                    .unwrap_or_default();
                 return Value::Array(units);
             }
             if let Some(Value::Number(_)) = map.get("$sse") {
-                let events = sse_by_pointer.get(pointer.as_str()).cloned().unwrap_or_default();
+                let events = sse_by_pointer
+                    .get(pointer.as_str())
+                    .cloned()
+                    .unwrap_or_default();
                 return Value::Array(events);
             }
 
             let mut out = Map::new();
             for (key, v) in map {
-                if key == "headers" {
-                    if let Value::String(marker) = v {
-                        if marker == "$headers" {
-                            let prev_len = push_pointer_segment(pointer, key);
-                            let array_key = pointer.clone();
-                            pointer.truncate(prev_len);
-                            let headers_value = units_by_key
-                                .get(&array_key)
-                                .and_then(|v| v.first().cloned())
-                                .unwrap_or(Value::Null);
-                            out.insert(key.clone(), headers_value);
-                            continue;
-                        }
-                    }
+                if key == "headers"
+                    && let Value::String(marker) = v
+                    && marker == "$headers"
+                {
+                    let prev_len = push_pointer_segment(pointer, key);
+                    let array_key = pointer.clone();
+                    pointer.truncate(prev_len);
+                    let headers_value = units_by_key
+                        .get(&array_key)
+                        .and_then(|v| v.first().cloned())
+                        .unwrap_or(Value::Null);
+                    out.insert(key.clone(), headers_value);
+                    continue;
                 }
                 let prev_len = push_pointer_segment(pointer, key);
                 let rebuilt = rebuild_inner(v, pointer, units_by_key, sse_by_pointer);
@@ -360,7 +372,10 @@ mod tests {
             ]
         });
         let result = extract_units(&payload);
-        assert_eq!(result.skeleton["attempts"][0]["messages"], json!({"$units": 1}));
+        assert_eq!(
+            result.skeleton["attempts"][0]["messages"],
+            json!({"$units": 1})
+        );
         assert_eq!(result.units.len(), 1);
         assert_eq!(result.units[0].kind, UnitKind::Message);
         assert_eq!(result.units[0].array_key, "/attempts/0/messages");
@@ -379,7 +394,7 @@ mod tests {
             UnitKind::Scalars,
         ] {
             let s = kind.as_str();
-            assert_eq!(UnitKind::from_str(s), Some(kind));
+            assert_eq!(UnitKind::parse_str(s), Some(kind));
         }
     }
 
@@ -421,7 +436,10 @@ mod tests {
         let result = extract_units(&payload);
         let mut units_by_key: HashMap<String, Vec<Value>> = HashMap::new();
         for unit in &result.units {
-            units_by_key.entry(unit.array_key.clone()).or_default().push(unit.value.clone());
+            units_by_key
+                .entry(unit.array_key.clone())
+                .or_default()
+                .push(unit.value.clone());
         }
         let mut sse_by_pointer: HashMap<String, Vec<Value>> = HashMap::new();
         for occ in &result.sse_occurrences {

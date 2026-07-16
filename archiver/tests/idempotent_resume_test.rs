@@ -76,7 +76,11 @@ fn resume_after_archived_not_deleted_reaches_deleted_without_rewriting_cold_unit
     // 源数据应已被删除。
     let hot_conn = Connection::open(&hot_db).unwrap();
     let remaining: i64 = hot_conn
-        .query_row("SELECT COUNT(*) FROM entries_v2 WHERE session_id = 's1'", [], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM entries_v2 WHERE session_id = 's1'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(remaining, 0);
 }

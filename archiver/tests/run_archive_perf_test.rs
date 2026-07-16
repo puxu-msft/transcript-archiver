@@ -20,7 +20,11 @@ use std::time::Instant;
 use archiver::cli::run_archive;
 use rusqlite::Connection;
 
-fn make_multi_session_db(dir: &Path, session_count: usize, entries_per_session: usize) -> std::path::PathBuf {
+fn make_multi_session_db(
+    dir: &Path,
+    session_count: usize,
+    entries_per_session: usize,
+) -> std::path::PathBuf {
     let path = dir.join("hot.db");
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -58,7 +62,10 @@ fn run_archive_writes_correct_entries_per_session_multi_session() {
     let report = run_archive(&hot_db, None, 5000, &cold_unit_dir, false, &ledger_db).unwrap();
 
     assert_eq!(report.archived_session_ids.len(), 5);
-    assert!(report.deleted_session_ids.is_empty(), "未传 confirm 不应删除任何源数据");
+    assert!(
+        report.deleted_session_ids.is_empty(),
+        "未传 confirm 不应删除任何源数据"
+    );
 
     // 每个 session 的冷单元应恰好含该 session 自己的 entry，不多不少、
     // 不串 session（若退化为「全库扫描再过滤」写错了过滤逻辑会在这里
@@ -66,7 +73,11 @@ fn run_archive_writes_correct_entries_per_session_multi_session() {
     for session_id in &report.archived_session_ids {
         let cold_path = cold_unit_dir.join(format!("{session_id}.db"));
         let assembled = archiver::coldunit::reader::read_cold_unit(&cold_path).unwrap();
-        assert_eq!(assembled.entries.len(), 3, "session {session_id} 应恰好有 3 个 entry");
+        assert_eq!(
+            assembled.entries.len(),
+            3,
+            "session {session_id} 应恰好有 3 个 entry"
+        );
         for e in &assembled.entries {
             assert!(
                 e.entry_id.starts_with(session_id.as_str()),
@@ -92,7 +103,15 @@ fn run_archive_scales_with_session_count_not_total_entries() {
     let cold_unit_dir_small = dir_small.path().join("cold");
     let ledger_db_small = dir_small.path().join("ledger.db");
     let start_small = Instant::now();
-    let report_small = run_archive(&hot_db_small, None, 5000, &cold_unit_dir_small, false, &ledger_db_small).unwrap();
+    let report_small = run_archive(
+        &hot_db_small,
+        None,
+        5000,
+        &cold_unit_dir_small,
+        false,
+        &ledger_db_small,
+    )
+    .unwrap();
     let elapsed_small = start_small.elapsed();
     assert_eq!(report_small.archived_session_ids.len(), 15);
 
@@ -101,7 +120,15 @@ fn run_archive_scales_with_session_count_not_total_entries() {
     let cold_unit_dir_large = dir_large.path().join("cold");
     let ledger_db_large = dir_large.path().join("ledger.db");
     let start_large = Instant::now();
-    let report_large = run_archive(&hot_db_large, None, 5000, &cold_unit_dir_large, false, &ledger_db_large).unwrap();
+    let report_large = run_archive(
+        &hot_db_large,
+        None,
+        5000,
+        &cold_unit_dir_large,
+        false,
+        &ledger_db_large,
+    )
+    .unwrap();
     let elapsed_large = start_large.elapsed();
     assert_eq!(report_large.archived_session_ids.len(), 60);
 

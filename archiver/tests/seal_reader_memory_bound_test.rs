@@ -30,7 +30,11 @@ fn read_vm_hwm_kb() -> Option<u64> {
 /// 一段 `row_size_bytes` 字节的大文本（低压缩比——用近似随机的重复但
 /// 各不相同的内容，避免 zstd 把整列压成几乎为零，从而让"整列解压后
 /// 的真实字节数"确实很大，才能有效检验"是否被一次性缓冲"）。
-fn make_large_column_seal_db(dir: &std::path::Path, row_count: usize, row_size_bytes: usize) -> std::path::PathBuf {
+fn make_large_column_seal_db(
+    dir: &std::path::Path,
+    row_count: usize,
+    row_size_bytes: usize,
+) -> std::path::PathBuf {
     let path = dir.join("large_column_seal.db");
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -45,8 +49,11 @@ fn make_large_column_seal_db(dir: &std::path::Path, row_count: usize, row_size_b
         "columns": ["[\"clientRequest\",\"messages\"]"],
         "entryIds": entry_ids,
     });
-    conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-        .unwrap();
+    conn.execute(
+        "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+        [meta.to_string()],
+    )
+    .unwrap();
 
     // 每行内容各不相同（用行号 + 一段伪随机字节填充），避免 zstd 把
     // 整列压缩到几乎为零，从而让解压后的真实字节数确实达到目标量级。
@@ -58,7 +65,9 @@ fn make_large_column_seal_db(dir: &std::path::Path, row_count: usize, row_size_b
         let mut seed: u64 = i as u64 + 1;
         let mut payload = String::with_capacity(row_size_bytes);
         while payload.len() < row_size_bytes {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             payload.push_str(&format!("{seed:016x}"));
         }
         payload.truncate(row_size_bytes);
@@ -93,7 +102,8 @@ fn locating_a_line_near_start_of_large_column_keeps_peak_memory_bounded() {
 
     let baseline_vm_hwm = read_vm_hwm_kb();
 
-    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let conn =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let entry_json = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None)
         .unwrap()
         .expect("应能读到 index=0 的 entry");

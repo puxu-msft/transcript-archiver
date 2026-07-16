@@ -114,6 +114,33 @@ pub fn select_cold_sessions(
     })
 }
 
+/// 把一个文件系统路径编码进 sqlite URI 的 `file:` scheme（供
+/// [`attach_tier1`] 使用）。
+///
+/// **2 minor 修复之一（Phase 5 收尾）**：原实现直接 `format!("file:{}?
+/// mode=ro", path.display())`，若 `path` 本身含 `?`/`#`/`%` 等 URI 保留
+/// 字符（sqlite URI 语法里 `?` 引出 query 参数、`#` 引出 fragment，Linux
+/// 文件名允许含这些字符——虽然现网路径罕见，但用户自定义
+/// `--tier1-db`/`ARCHIVE_DIR` 时不能排除），会把路径错误地截断/拆分成
+/// 「路径的一部分 + 意外的 query 参数」，导致 ATTACH 打开了错误的文件
+/// 甚至报出难以理解的 sqlite 错误。按 sqlite URI 规范对路径的保留字符
+/// 做 `%XX` 百分号转义（`%` 本身也须先转义为 `%25`，否则会和后续转义的
+/// `%XX` 产生歧义）。
+fn encode_path_for_sqlite_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// ATTACH 一个 TIER-1 `archive.db`（只读）为 `tier1`，供后续跨库
 /// `NOT EXISTS` 查询引用 `tier1.entries_v2`/`tier1.tier1_locator`/
 /// `tier1.tier2_manifest`。
@@ -127,7 +154,7 @@ pub fn select_cold_sessions(
 /// 调用方应先跑 TS 侧的 schema 迁移补齐表结构（`openArchiveDb` 已经会
 /// 建这两张表，只是可能為空），再执行本选择。
 fn attach_tier1(conn: &Connection, tier1_path: &Path) -> Result<(), SessionSelectError> {
-    let uri = format!("file:{}?mode=ro", tier1_path.display());
+    let uri = format!("file:{}?mode=ro", encode_path_for_sqlite_uri(tier1_path));
     conn.execute("ATTACH DATABASE ?1 AS tier1", [uri])?;
     Ok(())
 }
@@ -158,7 +185,7 @@ pub fn enumerate_tier_only_split_sessions(
     tier1_db_path: &Path,
 ) -> Result<Vec<String>, SessionSelectError> {
     let conn = connection::open_readonly(tier1_db_path)?;
-    let uri = format!("file:{}?mode=ro", hot_db_path.display());
+    let uri = format!("file:{}?mode=ro", encode_path_for_sqlite_uri(hot_db_path));
     conn.execute("ATTACH DATABASE ?1 AS hot", [uri])?;
 
     let sql = "
@@ -295,6 +322,67 @@ mod tests {
         assert_eq!(
             result.selected_session_ids,
             vec!["older".to_string(), "newer".to_string()]
+        );
+    }
+
+    #[test]
+    fn encode_path_for_sqlite_uri_escapes_reserved_characters() {
+        // 2 minor 修复（Phase 5 收尾）：`?`/`#`/`%`/空格 是 sqlite URI
+        // 的保留/特殊字符，必须转义，否则会被误解析为 query/fragment
+        // 边界或产生歧义的百分号转义序列。
+        let path = Path::new("/tmp/weird?name#with%percent and space/archive.db");
+        let encoded = encode_path_for_sqlite_uri(path);
+        assert_eq!(
+            encoded,
+            "/tmp/weird%3Fname%23with%25percent%20and%20space/archive.db"
+        );
+    }
+
+    #[test]
+    fn select_cold_sessions_works_with_tier1_path_containing_reserved_uri_characters() {
+        // 端到端验证：即使 tier1_db_path 含 `?`/`#` 等字符，
+        // `select_cold_sessions` 的跨库排除查询仍能正确 ATTACH 并生效
+        // （回归修复前的行为：未转义会导致 ATTACH 打开错误路径/报
+        // 「无法解析 URI」错误）。
+        let dir = tempfile::tempdir().unwrap();
+        let weird_dir = dir.path().join("weird?dir#name");
+        std::fs::create_dir_all(&weird_dir).unwrap();
+
+        let hot_path = make_hot_db(dir.path(), "hot.db");
+        let hot_conn = Connection::open(&hot_path).unwrap();
+        insert_entry(&hot_conn, "e1", Some("split-session"), 1000);
+        insert_entry(&hot_conn, "e2", Some("complete-session"), 1000);
+        drop(hot_conn);
+
+        let tier1_path = weird_dir.join("archive.db");
+        let tier1_conn = Connection::open(&tier1_path).unwrap();
+        tier1_conn
+            .execute_batch(
+                "CREATE TABLE entries_v2 (id TEXT PRIMARY KEY, session_id TEXT, started_at INTEGER, status TEXT, blob_gz BLOB);
+                 CREATE TABLE tier1_locator (entry_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seal_file TEXT NOT NULL, index_in_session INTEGER NOT NULL);
+                 CREATE TABLE tier2_manifest (entry_id TEXT PRIMARY KEY, session_id TEXT, seal_file TEXT, index_in_session INTEGER);",
+            )
+            .unwrap();
+        insert_entry(&tier1_conn, "e1-tier1", Some("split-session"), 500);
+        drop(tier1_conn);
+
+        let result = select_cold_sessions(
+            &hot_path,
+            Some(&tier1_path),
+            &SessionSelectConfig { cutoff_ms: 5000 },
+        )
+        .unwrap();
+
+        assert!(
+            !result
+                .selected_session_ids
+                .contains(&"split-session".to_string()),
+            "含特殊字符路径的 tier1_db 应仍能正确 ATTACH 并排除分裂 session"
+        );
+        assert!(
+            result
+                .selected_session_ids
+                .contains(&"complete-session".to_string())
         );
     }
 }

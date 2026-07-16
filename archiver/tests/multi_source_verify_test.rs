@@ -33,7 +33,8 @@ fn make_entries_v2_db(
     )
     .unwrap();
     for (id, started_at, head) in entries {
-        let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(head).unwrap()[..], 3).unwrap();
+        let head_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(head).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, started_at, blob_gz) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![id, SESSION_ID, started_at, head_bytes],
@@ -61,8 +62,11 @@ fn make_tier2_seal_db(
         "columns": ["[\"id\"]", "[\"sessionId\"]", "[\"startedAt\"]", "[\"clientRequest\",\"messages\"]"],
         "entryIds": entry_ids,
     });
-    conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-        .unwrap();
+    conn.execute(
+        "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+        [meta.to_string()],
+    )
+    .unwrap();
 
     let idx: Vec<i64> = (0..entries.len() as i64).collect();
     let insert_column = |name: &str, vals: Vec<serde_json::Value>| {
@@ -80,20 +84,36 @@ fn make_tier2_seal_db(
         .unwrap();
     };
 
-    insert_column("[\"id\"]", entries.iter().map(|(id, _, _)| serde_json::json!(id)).collect());
+    insert_column(
+        "[\"id\"]",
+        entries
+            .iter()
+            .map(|(id, _, _)| serde_json::json!(id))
+            .collect(),
+    );
     insert_column(
         "[\"sessionId\"]",
-        entries.iter().map(|_| serde_json::json!(SESSION_ID)).collect(),
+        entries
+            .iter()
+            .map(|_| serde_json::json!(SESSION_ID))
+            .collect(),
     );
     insert_column(
         "[\"startedAt\"]",
-        entries.iter().map(|(_, started_at, _)| serde_json::json!(started_at)).collect(),
+        entries
+            .iter()
+            .map(|(_, started_at, _)| serde_json::json!(started_at))
+            .collect(),
     );
     insert_column(
         "[\"clientRequest\",\"messages\"]",
         entries
             .iter()
-            .map(|(_, _, head)| head.get("messages").cloned().unwrap_or(serde_json::Value::Null))
+            .map(|(_, _, head)| {
+                head.get("messages")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            })
             .collect(),
     );
 
@@ -102,21 +122,35 @@ fn make_tier2_seal_db(
 
 /// 构造标准三层分裂 fixture：HOT(e3) + TIER-1(e2) + TIER-2(e1)。返回
 /// (hot_path, tier1_path, seal_path, tempdir)。
-fn make_three_tier_fixture(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+fn make_three_tier_fixture(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let hot_path = make_entries_v2_db(
         dir,
         "history.db",
-        &[("e3", 300, serde_json::json!({"messages": [{"role": "user", "content": "hot-new"}]}))],
+        &[(
+            "e3",
+            300,
+            serde_json::json!({"messages": [{"role": "user", "content": "hot-new"}]}),
+        )],
     );
     let tier1_path = make_entries_v2_db(
         dir,
         "archive.db",
-        &[("e2", 200, serde_json::json!({"messages": [{"role": "user", "content": "tier1-mid"}]}))],
+        &[(
+            "e2",
+            200,
+            serde_json::json!({"messages": [{"role": "user", "content": "tier1-mid"}]}),
+        )],
     );
     let seal_path = make_tier2_seal_db(
         dir,
         "archive-t2-sess-multi-verify.db",
-        &[("e1", 100, serde_json::json!({"messages": [{"role": "user", "content": "tier2-old"}]}))],
+        &[(
+            "e1",
+            100,
+            serde_json::json!({"messages": [{"role": "user", "content": "tier2-old"}]}),
+        )],
     );
     (hot_path, tier1_path, seal_path)
 }
@@ -142,7 +176,8 @@ fn multi_source_verify_passes_for_merged_cold_unit_spanning_three_tiers() {
 
     // **核心断言**：单源 verify（旧实现的等价调用）在这个 merged 冷单元
     // 上必然失败——只查 HOT 的 entries_v2 只能找到 1/3 个 entry。
-    let single_source_result = archiver::verify::verify_cold_unit_against_source(&cold_path, &hot_conn, SESSION_ID);
+    let single_source_result =
+        archiver::verify::verify_cold_unit_against_source(&cold_path, &hot_conn, SESSION_ID);
     assert!(
         single_source_result.is_err(),
         "单源 verify 应该在 merged 冷单元上失败（这正是 A 块要修复的问题）"
@@ -200,5 +235,8 @@ fn multi_source_verify_fails_when_one_tier_missing_an_entry() {
         tier2_seal_files: vec![seal_path],
     };
     let result = verify_cold_unit_against_sources(&cold_path, &verify_sources, SESSION_ID);
-    assert!(matches!(result, Err(VerifyError::EntryCountMismatch { .. })));
+    assert!(matches!(
+        result,
+        Err(VerifyError::EntryCountMismatch { .. })
+    ));
 }

@@ -111,7 +111,10 @@ mod tests {
         let compressed = compress_block(&original).unwrap();
         let result = decompress_block_with_limit(&compressed, 100);
         assert!(
-            matches!(result, Err(BlockCodecError::DecompressedTooLarge { limit: 100 })),
+            matches!(
+                result,
+                Err(BlockCodecError::DecompressedTooLarge { limit: 100 })
+            ),
             "超限应显式报错，实际结果: {result:?}"
         );
     }

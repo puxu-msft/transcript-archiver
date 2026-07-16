@@ -135,7 +135,7 @@ pub fn apply_overlay(
             _ => {
                 return Err(ApplyOverlayError::TargetNotObject {
                     pointer: entry.parent_pointer.clone(),
-                })
+                });
             }
         }
     }
@@ -245,7 +245,11 @@ mod tests {
         assert_eq!(overlay.len(), 2);
         // 干净树里两处 cache_control 都被移除。
         assert!(stripped["system"][0].get("cache_control").is_none());
-        assert!(stripped["messages"][0]["content"][0].get("cache_control").is_none());
+        assert!(
+            stripped["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
     }
 
     #[test]
@@ -258,7 +262,8 @@ mod tests {
             ]
         });
         let (stripped, overlay) = strip_volatile(&original);
-        let reconstructed = apply_overlay(&stripped, &overlay).expect("apply_overlay should succeed");
+        let reconstructed =
+            apply_overlay(&stripped, &overlay).expect("apply_overlay should succeed");
         assert_eq!(
             reconstructed, original,
             "剥离后再贴回 overlay 必须精确还原原始树（canonical 相等）"

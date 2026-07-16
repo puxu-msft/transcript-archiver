@@ -131,6 +131,9 @@ mod tests {
 
         // 只读连接上任何写语句都必须失败。
         let write_result = conn.execute("INSERT INTO t(x) VALUES (1)", []);
-        assert!(write_result.is_err(), "write on readonly connection must fail");
+        assert!(
+            write_result.is_err(),
+            "write on readonly connection must fail"
+        );
     }
 }

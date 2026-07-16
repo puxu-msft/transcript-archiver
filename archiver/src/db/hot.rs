@@ -43,7 +43,10 @@ pub enum HotReadError {
     RequestGroupNotArray { entry_id: String },
 
     #[error("request_group 成员缺少必需字段 {field}（entry_id={entry_id}）")]
-    RequestGroupMemberMissingField { entry_id: String, field: &'static str },
+    RequestGroupMemberMissingField {
+        entry_id: String,
+        field: &'static str,
+    },
 }
 
 /// 列出一个数据库里全部 `entries_v2.id`（按插入顺序，供逐 entry 流式处理，
@@ -61,8 +64,13 @@ pub fn list_entry_ids(conn: &Connection) -> Result<Vec<String>, HotReadError> {
 /// `started_at` 升序（早的在前）——供 Phase 4 `merge.rs` 收集跨层分裂
 /// session 的全部 entry 用（HOT/TIER-1 共用同一 schema，本函数对两者
 /// 都适用，避免各自重复实现一份"按 session 查询"的 SQL）。
-pub fn list_entry_ids_for_session(conn: &Connection, session_id: &str) -> Result<Vec<String>, HotReadError> {
-    let mut stmt = conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1 ORDER BY started_at ASC, id ASC")?;
+pub fn list_entry_ids_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<String>, HotReadError> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM entries_v2 WHERE session_id = ?1 ORDER BY started_at ASC, id ASC",
+    )?;
     let ids = stmt
         .query_map([session_id], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -88,12 +96,11 @@ pub fn read_entry(conn: &Connection, entry_id: &str) -> Result<Entry, HotReadErr
     let columns = entries_v2_columns(conn)?;
     let (scalars, blob_gz) = read_entries_v2_row(conn, &columns, entry_id)?;
 
-    let head_payload =
-        codec::decompress_json(&blob_gz).map_err(|source| HotReadError::Codec {
-            entry_id: Some(entry_id.to_string()),
-            context: "entries_v2.blob_gz (head blob)",
-            source,
-        })?;
+    let head_payload = codec::decompress_json(&blob_gz).map_err(|source| HotReadError::Codec {
+        entry_id: Some(entry_id.to_string()),
+        context: "entries_v2.blob_gz (head blob)",
+        source,
+    })?;
 
     let stages = read_stage_payloads(conn, entry_id)?;
     let aux = read_aux_facets(conn, entry_id)?;
@@ -157,10 +164,7 @@ fn read_entries_v2_row(
 /// NULL/整数/浮点/文本/二进制（二进制列在本函数只用于非 `blob_gz` 的场景，
 /// 目前 `entries_v2` 除 `blob_gz` 外没有其它 BLOB 列，遇到时退化为
 /// base64 字符串，保证不 panic、不丢信息）。
-fn sqlite_value_to_json(
-    row: &rusqlite::Row<'_>,
-    idx: usize,
-) -> rusqlite::Result<Value> {
+fn sqlite_value_to_json(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
     use rusqlite::types::ValueRef;
     let value_ref = row.get_ref(idx)?;
     Ok(match value_ref {
@@ -169,9 +173,7 @@ fn sqlite_value_to_json(
         ValueRef::Real(f) => serde_json::Number::from_f64(f)
             .map(Value::Number)
             .unwrap_or(Value::Null),
-        ValueRef::Text(t) => {
-            Value::String(String::from_utf8_lossy(t).into_owned())
-        }
+        ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
         ValueRef::Blob(b) => {
             use std::fmt::Write;
             let mut hex = String::with_capacity(b.len() * 2);
@@ -222,9 +224,11 @@ fn read_stage_payloads(
                     context: "entry_stages.blob_gz (request_group container)",
                     source,
                 })?;
-            let members = decoded.as_array().ok_or_else(|| HotReadError::RequestGroupNotArray {
-                entry_id: entry_id.to_string(),
-            })?;
+            let members = decoded
+                .as_array()
+                .ok_or_else(|| HotReadError::RequestGroupNotArray {
+                    entry_id: entry_id.to_string(),
+                })?;
             for member in members {
                 let member_stage = member
                     .get("stage")
@@ -241,13 +245,12 @@ fn read_stage_payloads(
                         entry_id: entry_id.to_string(),
                         field: "attemptIndex",
                     })?;
-                let member_payload = member
-                    .get("payload")
-                    .cloned()
-                    .ok_or_else(|| HotReadError::RequestGroupMemberMissingField {
+                let member_payload = member.get("payload").cloned().ok_or_else(|| {
+                    HotReadError::RequestGroupMemberMissingField {
                         entry_id: entry_id.to_string(),
                         field: "payload",
-                    })?;
+                    }
+                })?;
                 out.push(StagePayload {
                     stage: member_stage,
                     attempt_index: member_attempt_index,
@@ -301,7 +304,8 @@ mod tests {
         .unwrap();
 
         let head = serde_json::json!({"foo": "bar"});
-        let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
+        let head_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, blob_gz, prev_req_id) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params!["e1", "s1", head_bytes, "e0"],
@@ -312,7 +316,8 @@ mod tests {
             {"stage": "inbound_request", "attemptIndex": -1, "payload": {"a": 1}},
             {"stage": "effective_request", "attemptIndex": 0, "payload": {"b": 2}},
         ]);
-        let rg_bytes = zstd::stream::encode_all(&serde_json::to_vec(&rg_members).unwrap()[..], 3).unwrap();
+        let rg_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&rg_members).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entry_stages (entry_id, stage, attempt_index, created_at, blob_gz) VALUES (?1, 'request_group', -1, 0, ?2)",
             rusqlite::params!["e1", rg_bytes],
@@ -320,7 +325,8 @@ mod tests {
         .unwrap();
 
         let plain_payload = serde_json::json!({"c": 3});
-        let plain_bytes = zstd::stream::encode_all(&serde_json::to_vec(&plain_payload).unwrap()[..], 3).unwrap();
+        let plain_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&plain_payload).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entry_stages (entry_id, stage, attempt_index, created_at, blob_gz) VALUES (?1, 'client_request', -1, 0, ?2)",
             rusqlite::params!["e1", plain_bytes],
@@ -397,8 +403,10 @@ mod tests {
              CREATE TABLE req_aux (req_id TEXT, source TEXT, text TEXT);",
         )
         .unwrap();
-        let head = serde_json::json!({"legacy": true, "messages": [{"role": "user", "content": "hi"}]});
-        let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
+        let head =
+            serde_json::json!({"legacy": true, "messages": [{"role": "user", "content": "hi"}]});
+        let head_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, blob_gz) VALUES ('e2', 's1', ?1)",
             rusqlite::params![head_bytes],

@@ -95,7 +95,9 @@ fn independent_read_stage_set(conn: &Connection, entry_id: &str) -> BTreeSet<Sta
 fn hot_small_fixture_every_entry_roundtrips_losslessly() {
     let conn = fixture_conn("hot_small.db");
 
-    let mut stmt = conn.prepare("SELECT id FROM entries_v2 ORDER BY id").unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id FROM entries_v2 ORDER BY id")
+        .unwrap();
     let entry_ids: Vec<String> = stmt
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -205,8 +207,8 @@ fn build_synthetic_legacy_fixture(dir: &Path) -> std::path::PathBuf {
             "model": "claude-legacy"
         }
     });
-    let blob = zstd::stream::encode_all(&serde_json::to_vec(&legacy_full_entry).unwrap()[..], 3)
-        .unwrap();
+    let blob =
+        zstd::stream::encode_all(&serde_json::to_vec(&legacy_full_entry).unwrap()[..], 3).unwrap();
 
     conn.execute(
         "INSERT INTO entries_v2 (id, session_id, started_at, status, blob_gz) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -247,13 +249,18 @@ fn synthetic_legacy_head_only_entry_roundtrips_losslessly_and_is_flagged_legacy(
     // legacy 行的 messages 必须原样可见（无损，不是「legacy 行读不到 messages」）。
     let messages = &parsed.head_payload["inboundRequest"]["messages"];
     assert_eq!(messages.as_array().unwrap().len(), 2);
-    assert_eq!(messages[0]["content"], Value::String("hello from legacy row".to_string()));
+    assert_eq!(
+        messages[0]["content"],
+        Value::String("hello from legacy row".to_string())
+    );
 }
 
 #[test]
 fn tier1_small_fixture_every_entry_roundtrips_losslessly() {
     let conn = fixture_conn("tier1_small.db");
-    let mut stmt = conn.prepare("SELECT id FROM entries_v2 ORDER BY id").unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id FROM entries_v2 ORDER BY id")
+        .unwrap();
     let entry_ids: Vec<String> = stmt
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -262,7 +269,8 @@ fn tier1_small_fixture_every_entry_roundtrips_losslessly() {
     assert!(!entry_ids.is_empty());
 
     for entry_id in &entry_ids {
-        let parsed = read_entry(&conn, entry_id).expect("read_entry should succeed on tier1 schema");
+        let parsed =
+            read_entry(&conn, entry_id).expect("read_entry should succeed on tier1 schema");
         let head_blob: Vec<u8> = conn
             .query_row(
                 "SELECT blob_gz FROM entries_v2 WHERE id = ?1",

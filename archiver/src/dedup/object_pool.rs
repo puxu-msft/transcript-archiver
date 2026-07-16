@@ -9,7 +9,9 @@
 //! 本身对存储格式一无所知。
 
 use crate::coldunit::blocks::{BlockBuffers, BlockLocator, DedupTable, ObjectLocation};
-use crate::dedup::hasher::{canonical_msgpack, compare_bucket, content_hash, BucketMatch, ContentHash};
+use crate::dedup::hasher::{
+    BucketMatch, ContentHash, canonical_msgpack, compare_bucket, content_hash,
+};
 use crate::model::message::UnitKind;
 use serde_json::Value;
 
@@ -33,7 +35,9 @@ impl InsertOutcome {
     /// 提取 `obj_id`（`Inserted`/`Deduplicated` 分支才有意义）。
     pub fn obj_id(&self) -> Option<i64> {
         match self {
-            InsertOutcome::Inserted { obj_id, .. } | InsertOutcome::Deduplicated { obj_id, .. } => Some(*obj_id),
+            InsertOutcome::Inserted { obj_id, .. } | InsertOutcome::Deduplicated { obj_id, .. } => {
+                Some(*obj_id)
+            }
             InsertOutcome::HashCollision { .. } => None,
         }
     }
@@ -125,7 +129,14 @@ impl ObjectPool {
                 );
                 Ok(InsertOutcome::Inserted { hash, obj_id })
             }
-            Some((obj_id, ObjectLocation::Buffered { kind, offset, length })) => {
+            Some((
+                obj_id,
+                ObjectLocation::Buffered {
+                    kind,
+                    offset,
+                    length,
+                },
+            )) => {
                 // 完整字节比对性能路径：命中对象仍在当前未 flush 的累积
                 // 缓冲区内，直接切片读取，不涉及任何解压（plan.md §5
                 // minor 修复的核心）。
@@ -139,7 +150,13 @@ impl ObjectPool {
         }
     }
 
-    fn resolve_match(&mut self, hash: ContentHash, obj_id: i64, existing_bytes: &[u8], new_bytes: &[u8]) -> InsertOutcome {
+    fn resolve_match(
+        &mut self,
+        hash: ContentHash,
+        obj_id: i64,
+        existing_bytes: &[u8],
+        new_bytes: &[u8],
+    ) -> InsertOutcome {
         match compare_bucket(existing_bytes, new_bytes) {
             BucketMatch::Identical => InsertOutcome::Deduplicated { hash, obj_id },
             BucketMatch::Collision => {
@@ -182,7 +199,13 @@ mod tests {
     fn insert_new_value_yields_inserted_with_stable_hash() {
         let mut pool = ObjectPool::new(1024);
         let mut no_flush = NoFlushedObjects;
-        let outcome = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "hi"}), &mut no_flush).unwrap();
+        let outcome = pool
+            .insert(
+                UnitKind::Message,
+                &json!({"role": "user", "content": "hi"}),
+                &mut no_flush,
+            )
+            .unwrap();
         assert!(matches!(outcome, InsertOutcome::Inserted { .. }));
         assert_eq!(pool.unique_count(), 1);
         assert_eq!(outcome.obj_id(), Some(1));
@@ -194,21 +217,45 @@ mod tests {
         let mut no_flush = NoFlushedObjects;
         let value = json!({"role": "user", "content": "duplicate me"});
 
-        let first = pool.insert(UnitKind::Message, &value, &mut no_flush).unwrap();
-        let second = pool.insert(UnitKind::Message, &value, &mut no_flush).unwrap();
+        let first = pool
+            .insert(UnitKind::Message, &value, &mut no_flush)
+            .unwrap();
+        let second = pool
+            .insert(UnitKind::Message, &value, &mut no_flush)
+            .unwrap();
 
         assert!(matches!(first, InsertOutcome::Inserted { .. }));
         assert!(matches!(second, InsertOutcome::Deduplicated { .. }));
-        assert_eq!(pool.unique_count(), 1, "去重后唯一对象数应为 1，不应重复存储");
-        assert_eq!(first.obj_id(), second.obj_id(), "去重命中应复用同一个 obj_id");
+        assert_eq!(
+            pool.unique_count(),
+            1,
+            "去重后唯一对象数应为 1，不应重复存储"
+        );
+        assert_eq!(
+            first.obj_id(),
+            second.obj_id(),
+            "去重命中应复用同一个 obj_id"
+        );
     }
 
     #[test]
     fn insert_different_values_are_both_kept() {
         let mut pool = ObjectPool::new(1024 * 1024);
         let mut no_flush = NoFlushedObjects;
-        let o1 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "a"}), &mut no_flush).unwrap();
-        let o2 = pool.insert(UnitKind::Message, &json!({"role": "user", "content": "b"}), &mut no_flush).unwrap();
+        let o1 = pool
+            .insert(
+                UnitKind::Message,
+                &json!({"role": "user", "content": "a"}),
+                &mut no_flush,
+            )
+            .unwrap();
+        let o2 = pool
+            .insert(
+                UnitKind::Message,
+                &json!({"role": "user", "content": "b"}),
+                &mut no_flush,
+            )
+            .unwrap();
         assert_eq!(pool.unique_count(), 2);
         assert_ne!(o1.obj_id(), o2.obj_id());
     }
@@ -217,8 +264,10 @@ mod tests {
     fn insert_across_different_kinds_are_independent() {
         let mut pool = ObjectPool::new(1024 * 1024);
         let mut no_flush = NoFlushedObjects;
-        pool.insert(UnitKind::Message, &json!({"a": 1}), &mut no_flush).unwrap();
-        pool.insert(UnitKind::Tool, &json!({"a": 1}), &mut no_flush).unwrap();
+        pool.insert(UnitKind::Message, &json!({"a": 1}), &mut no_flush)
+            .unwrap();
+        pool.insert(UnitKind::Tool, &json!({"a": 1}), &mut no_flush)
+            .unwrap();
         // 同样的 JSON 内容，但 kind 不同——canonical_msgpack 编码相同,
         // hash 也相同(hash 不含 kind 信息), 所以第二次插入应视为去重命中
         // (dedup_table 是全局按 hash 去重, 不分 kind 维度)。这是有意为之
@@ -238,7 +287,8 @@ mod tests {
         for i in 0..100_000u32 {
             let dedup_key = i % 50_000; // 一半重复
             let value = json!({"idx": dedup_key, "payload": format!("content-{dedup_key}")});
-            pool.insert(UnitKind::Message, &value, &mut no_flush).unwrap();
+            pool.insert(UnitKind::Message, &value, &mut no_flush)
+                .unwrap();
         }
         let elapsed = start.elapsed();
         assert_eq!(pool.unique_count(), 50_000);

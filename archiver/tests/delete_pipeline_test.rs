@@ -137,7 +137,7 @@ fn full_pipeline_deletes_cascades_gc_orphans_cleans_response_sessions_and_shrink
     write_cold_unit(
         &cold_path,
         &session_id,
-        entries.into_iter(),
+        entries,
         SourceTier::Hot,
     )
     .unwrap();
@@ -288,7 +288,7 @@ fn verified_but_not_confirmed_leaves_source_data_untouched() {
     write_cold_unit(
         &cold_path,
         &session_id,
-        entries.into_iter(),
+        entries,
         SourceTier::Hot,
     )
     .unwrap();
@@ -330,7 +330,7 @@ fn confirmed_but_cold_unit_not_fully_persisted_leaves_source_data_untouched() {
     write_cold_unit(
         &cold_path,
         &session_id,
-        entries.into_iter(),
+        entries,
         SourceTier::Hot,
     )
     .unwrap();

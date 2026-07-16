@@ -62,8 +62,10 @@ fn negative_zero_int_and_float_forms_are_distinguishable_from_positive_zero_repr
     // 两者与其正值同类型对照物（0 / 0.0）在 canonical_eq 下不完全等价，
     // 这里断言往返不改变书写形式（不做归一化），而不是断言具体的相等关系
     // （相等关系依赖 serde_json 内部数值表示，非本测试关注点）。
-    assert!(neg_zero_int_str.contains('-') || neg_zero_int_str == "0",
-        "序列化结果需在可辨识范围内（-0 或已知的等价 0 表示），不能产生未知输出: {neg_zero_int_str}");
+    assert!(
+        neg_zero_int_str.contains('-') || neg_zero_int_str == "0",
+        "序列化结果需在可辨识范围内（-0 或已知的等价 0 表示），不能产生未知输出: {neg_zero_int_str}"
+    );
 }
 
 #[test]
@@ -76,7 +78,9 @@ fn i64_boundary_and_u64_max_survive_roundtrip_without_precision_loss() {
     let i64_min = data["int_i64_min"].as_i64().expect("should parse as i64");
     assert_eq!(i64_min, i64::MIN);
 
-    let u64_max = data["int_u64_max"].as_u64().expect("should parse as u64 (beyond i64 range)");
+    let u64_max = data["int_u64_max"]
+        .as_u64()
+        .expect("should parse as u64 (beyond i64 range)");
     assert_eq!(u64_max, u64::MAX);
 
     // 往返后仍应保持精确（不退化为浮点近似）。
@@ -94,7 +98,11 @@ fn nfc_and_nfd_unicode_forms_are_not_normalized_and_remain_distinct() {
     let nfd = data["nfd_e_plus_combining_acute"].as_str().unwrap();
 
     assert_eq!(nfc.chars().count(), 1, "NFC 形式应是单个组合字符");
-    assert_eq!(nfd.chars().count(), 2, "NFD 形式应是 e + 独立的组合重音符两个 char");
+    assert_eq!(
+        nfd.chars().count(),
+        2,
+        "NFD 形式应是 e + 独立的组合重音符两个 char"
+    );
 
     assert_ne!(
         nfc, nfd,

@@ -48,10 +48,16 @@ fn seal_reader_real_archive_000n_files_read_via_embedded_layout() {
         assert!(path.exists(), "golden 文件缺失: {}", path.display());
         let conn = open_ro(&path);
 
-        let entry_ids = read_v2_entry_ids(&conn, path.to_str().unwrap()).expect("读取 entryIds 失败");
-        assert_eq!(entry_ids.len(), expected_count, "文件 {filename} 的 entryIds 长度应与 sealed_meta.count 一致");
+        let entry_ids =
+            read_v2_entry_ids(&conn, path.to_str().unwrap()).expect("读取 entryIds 失败");
+        assert_eq!(
+            entry_ids.len(),
+            expected_count,
+            "文件 {filename} 的 entryIds 长度应与 sealed_meta.count 一致"
+        );
 
-        let entries = read_all_sealed_entries(&conn, path.to_str().unwrap()).expect("读取全部 entry 失败（Embedded 布局分支）");
+        let entries = read_all_sealed_entries(&conn, path.to_str().unwrap())
+            .expect("读取全部 entry 失败（Embedded 布局分支）");
         assert_eq!(entries.len(), expected_count);
         for (i, entry) in entries.iter().enumerate() {
             assert_eq!(entry.id, entry_ids[i]);

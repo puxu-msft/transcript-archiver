@@ -171,7 +171,10 @@ mod tests {
         )
         .unwrap();
         let result = read_format_version(&conn);
-        assert!(matches!(result, Err(FormatError::UnsupportedVersion { .. })));
+        assert!(matches!(
+            result,
+            Err(FormatError::UnsupportedVersion { .. })
+        ));
     }
 
     #[test]
@@ -186,6 +189,9 @@ mod tests {
         )
         .unwrap();
         let result = read_format_version(&conn);
-        assert!(matches!(result, Err(FormatError::InvalidVersionValue { .. })));
+        assert!(matches!(
+            result,
+            Err(FormatError::InvalidVersionValue { .. })
+        ));
     }
 }

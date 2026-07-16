@@ -1,6 +1,8 @@
 //! CLI 入口，薄封装：解析参数、分派子命令、把内部错误转成友好的进程退出。
 
-use archiver::cli::{Cli, Command, run_archive, run_dry_run, run_ledger_status, run_resume, run_status};
+use archiver::cli::{
+    Cli, Command, run_archive, run_dry_run, run_ledger_status, run_resume, run_status,
+};
 use clap::Parser;
 
 fn main() -> anyhow::Result<()> {
@@ -91,7 +93,13 @@ fn main() -> anyhow::Result<()> {
             ledger_db,
             confirm,
         } => {
-            let report = run_resume(&hot_db, tier1_db.as_deref(), &cold_unit_dir, &ledger_db, confirm)?;
+            let report = run_resume(
+                &hot_db,
+                tier1_db.as_deref(),
+                &cold_unit_dir,
+                &ledger_db,
+                confirm,
+            )?;
             println!(
                 "resume: 已推进 {} 个 session（其中 {} 个跳过，{} 个新删除）",
                 report.archived_session_ids.len(),

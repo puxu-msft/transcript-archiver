@@ -96,7 +96,9 @@ pub enum SealReadError {
     #[error("v1 chunk blob 解压/解析失败: {0}")]
     ChunkParse(#[source] serde_json::Error),
 
-    #[error("解压后字节数达到或超过安全上限 {limit} 字节（column={column}），疑似解压炸弹或损坏 blob，已中止")]
+    #[error(
+        "解压后字节数达到或超过安全上限 {limit} 字节（column={column}），疑似解压炸弹或损坏 blob，已中止"
+    )]
     DecompressedTooLarge { column: String, limit: u64 },
 }
 
@@ -153,7 +155,9 @@ fn sealed_column_has_idx_column(conn: &Connection) -> Result<bool, rusqlite::Err
 
 /// 读取 v2 家族的 `sealed_meta`。
 fn read_sealed_meta(conn: &Connection, path: &str) -> Result<SealedMeta, SealReadError> {
-    let raw: String = conn.query_row("SELECT v FROM sealed_meta WHERE k='meta'", [], |row| row.get(0))?;
+    let raw: String = conn.query_row("SELECT v FROM sealed_meta WHERE k='meta'", [], |row| {
+        row.get(0)
+    })?;
     serde_json::from_str(&raw).map_err(|source| SealReadError::MetaParse {
         path: path.to_string(),
         source,
@@ -188,12 +192,18 @@ fn read_column_raw(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((idx_bytes, blob)) = row else { return Ok(None) };
+        let Some((idx_bytes, blob)) = row else {
+            return Ok(None);
+        };
         let idx: Vec<i64> = serde_json::from_slice(&idx_bytes).unwrap_or_default();
         Ok(Some((ColumnLayout::SeparateIdx { idx }, blob)))
     } else {
         let blob: Option<Vec<u8>> = conn
-            .query_row("SELECT blob FROM sealed_column WHERE name = ?1", [column_name], |row| row.get(0))
+            .query_row(
+                "SELECT blob FROM sealed_column WHERE name = ?1",
+                [column_name],
+                |row| row.get(0),
+            )
             .optional()?;
         Ok(blob.map(|b| (ColumnLayout::Embedded, b)))
     }
@@ -215,10 +225,11 @@ fn stream_ndjson_line_at(
     target_line: usize,
     column_name: &str,
 ) -> Result<Option<Value>, SealReadError> {
-    let mut decoder = zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
-        column: column_name.to_string(),
-        source,
-    })?;
+    let mut decoder =
+        zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
+            column: column_name.to_string(),
+            source,
+        })?;
 
     const READ_CHUNK: usize = 1024 * 1024;
     let mut buf = vec![0u8; READ_CHUNK];
@@ -227,10 +238,12 @@ fn stream_ndjson_line_at(
     let mut total_scanned: u64 = 0;
 
     loop {
-        let n = decoder.read(&mut buf).map_err(|source| SealReadError::ZstdDecompress {
-            column: column_name.to_string(),
-            source,
-        })?;
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|source| SealReadError::ZstdDecompress {
+                column: column_name.to_string(),
+                source,
+            })?;
         if n == 0 {
             break;
         }
@@ -246,10 +259,12 @@ fn stream_ndjson_line_at(
         for nl_pos in memchr::memchr_iter(b'\n', chunk) {
             line_buf.extend_from_slice(&chunk[start..nl_pos]);
             if current_line == target_line {
-                let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
-                    column: column_name.to_string(),
-                    line: target_line,
-                    source,
+                let value: Value = serde_json::from_slice(&line_buf).map_err(|source| {
+                    SealReadError::NdjsonParse {
+                        column: column_name.to_string(),
+                        line: target_line,
+                        source,
+                    }
                 })?;
                 return Ok(Some(value));
             }
@@ -263,11 +278,12 @@ fn stream_ndjson_line_at(
     // 最后一行可能没有结尾换行符（防御性处理，虽然上游写入总是每行加
     // `\n`，但读取路径不应该假设这一点）。
     if !line_buf.is_empty() && current_line == target_line {
-        let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
-            column: column_name.to_string(),
-            line: target_line,
-            source,
-        })?;
+        let value: Value =
+            serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
+                column: column_name.to_string(),
+                line: target_line,
+                source,
+            })?;
         return Ok(Some(value));
     }
 
@@ -283,11 +299,15 @@ fn stream_ndjson_line_at(
 /// 按行分发给各 entry"才是正确的内存/时间权衡；仍然保持流式扫描
 /// 边界、不整体缓冲成一个大字符串再切分，只是不提前退出）。同样用
 /// `memchr` 批量查找换行符（性能说明见 [`stream_ndjson_line_at`]）。
-fn stream_ndjson_all_lines(compressed: &[u8], column_name: &str) -> Result<Vec<Value>, SealReadError> {
-    let mut decoder = zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
-        column: column_name.to_string(),
-        source,
-    })?;
+fn stream_ndjson_all_lines(
+    compressed: &[u8],
+    column_name: &str,
+) -> Result<Vec<Value>, SealReadError> {
+    let mut decoder =
+        zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
+            column: column_name.to_string(),
+            source,
+        })?;
 
     const READ_CHUNK: usize = 1024 * 1024;
     let mut buf = vec![0u8; READ_CHUNK];
@@ -296,10 +316,12 @@ fn stream_ndjson_all_lines(compressed: &[u8], column_name: &str) -> Result<Vec<V
     let mut lines = Vec::new();
 
     loop {
-        let n = decoder.read(&mut buf).map_err(|source| SealReadError::ZstdDecompress {
-            column: column_name.to_string(),
-            source,
-        })?;
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|source| SealReadError::ZstdDecompress {
+                column: column_name.to_string(),
+                source,
+            })?;
         if n == 0 {
             break;
         }
@@ -314,11 +336,12 @@ fn stream_ndjson_all_lines(compressed: &[u8], column_name: &str) -> Result<Vec<V
         let mut start = 0usize;
         for nl_pos in memchr::memchr_iter(b'\n', chunk) {
             line_buf.extend_from_slice(&chunk[start..nl_pos]);
-            let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
-                column: column_name.to_string(),
-                line: lines.len(),
-                source,
-            })?;
+            let value: Value =
+                serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
+                    column: column_name.to_string(),
+                    line: lines.len(),
+                    source,
+                })?;
             lines.push(value);
             line_buf.clear();
             start = nl_pos + 1;
@@ -326,11 +349,12 @@ fn stream_ndjson_all_lines(compressed: &[u8], column_name: &str) -> Result<Vec<V
         line_buf.extend_from_slice(&chunk[start..]);
     }
     if !line_buf.is_empty() {
-        let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
-            column: column_name.to_string(),
-            line: lines.len(),
-            source,
-        })?;
+        let value: Value =
+            serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
+                column: column_name.to_string(),
+                line: lines.len(),
+                source,
+            })?;
         lines.push(value);
     }
 
@@ -339,11 +363,15 @@ fn stream_ndjson_all_lines(compressed: &[u8], column_name: &str) -> Result<Vec<V
 
 /// 整体解压 + 解析 `Embedded` 布局的 `{"idx":[...],"vals":[...]}` 列
 /// （无法行级流式定位，因为不是 NDJSON；显式尺寸上限守卫防解压炸弹）。
-fn decompress_embedded_column(compressed: &[u8], column_name: &str) -> Result<(Vec<i64>, Vec<Value>), SealReadError> {
-    let mut decoder = zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
-        column: column_name.to_string(),
-        source,
-    })?;
+fn decompress_embedded_column(
+    compressed: &[u8],
+    column_name: &str,
+) -> Result<(Vec<i64>, Vec<Value>), SealReadError> {
+    let mut decoder =
+        zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
+            column: column_name.to_string(),
+            source,
+        })?;
     let mut out = Vec::new();
     decoder
         .by_ref()
@@ -395,7 +423,9 @@ fn set_path(root: &mut Map<String, Value>, path: &[String], value: Value) {
     }
     let mut node = root;
     for key in &path[..path.len() - 1] {
-        let entry = node.entry(key.clone()).or_insert_with(|| Value::Object(Map::new()));
+        let entry = node
+            .entry(key.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
         if !entry.is_object() {
             *entry = Value::Object(Map::new());
         }
@@ -408,7 +438,11 @@ fn set_path(root: &mut Map<String, Value>, path: &[String], value: Value) {
 /// `HistoryEntry`（以顶层 JSON object 表示，未解析成内部 `Entry` 模型——
 /// 那一步在 [`seal_entry_json_to_model`] 里做，与 v1 共享同一个转换
 /// 函数）。
-fn read_v2_entry_json(conn: &Connection, path: &str, index_in_session: usize) -> Result<Option<Value>, SealReadError> {
+fn read_v2_entry_json(
+    conn: &Connection,
+    path: &str,
+    index_in_session: usize,
+) -> Result<Option<Value>, SealReadError> {
     let meta = read_sealed_meta(conn, path)?;
     if index_in_session >= meta.count {
         return Err(SealReadError::IndexOutOfRange {
@@ -538,22 +572,29 @@ fn read_v1_entry_json(
     session_id: Option<&str>,
 ) -> Result<Option<Value>, SealReadError> {
     let Some(session_id) = session_id else {
-        return Err(SealReadError::V1MissingSessionId { path: path.to_string() });
+        return Err(SealReadError::V1MissingSessionId {
+            path: path.to_string(),
+        });
     };
     let chunk_index = index_in_session / V1_CHUNK_SIZE;
     let offset = index_in_session % V1_CHUNK_SIZE;
     let key = v1_chunk_key(session_id, chunk_index);
     let blob: Option<Vec<u8>> = conn
-        .query_row("SELECT blob FROM sealed_chunk WHERE chunk_key = ?1", [&key], |row| row.get(0))
+        .query_row(
+            "SELECT blob FROM sealed_chunk WHERE chunk_key = ?1",
+            [&key],
+            |row| row.get(0),
+        )
         .optional()?;
     let Some(blob) = blob else {
         return Ok(None);
     };
 
-    let mut decoder = zstd::stream::Decoder::new(&blob[..]).map_err(|source| SealReadError::ZstdDecompress {
-        column: "sealed_chunk".to_string(),
-        source,
-    })?;
+    let mut decoder =
+        zstd::stream::Decoder::new(&blob[..]).map_err(|source| SealReadError::ZstdDecompress {
+            column: "sealed_chunk".to_string(),
+            source,
+        })?;
     let mut out = Vec::new();
     decoder
         .by_ref()
@@ -589,7 +630,9 @@ pub fn read_sealed_entry_json(
     if has_table(conn, "sealed_chunk")? {
         return read_v1_entry_json(conn, path, index_in_session, session_id);
     }
-    Err(SealReadError::UnrecognizedFormat { path: path.to_string() })
+    Err(SealReadError::UnrecognizedFormat {
+        path: path.to_string(),
+    })
 }
 
 /// 读取一个 seal 文件的 `sealed_meta`（v2 家族）里的 `entryIds`，供调用方
@@ -652,7 +695,9 @@ pub fn seal_entry_json_to_model(entry_json: Value) -> Entry {
         .remove("id")
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_default();
-    let session_id = obj.remove("sessionId").and_then(|v| v.as_str().map(|s| s.to_string()));
+    let session_id = obj
+        .remove("sessionId")
+        .and_then(|v| v.as_str().map(|s| s.to_string()));
 
     let mut stages = Vec::new();
 
@@ -673,7 +718,9 @@ pub fn seal_entry_json_to_model(entry_json: Value) -> Entry {
 
     if let Some(Value::Array(attempts)) = obj.remove("attempts") {
         for attempt in attempts {
-            let Value::Object(mut a) = attempt else { continue };
+            let Value::Object(mut a) = attempt else {
+                continue;
+            };
             let attempt_index = a.get("index").and_then(Value::as_i64).unwrap_or(0);
             if let Some(effective_source) = a.remove("effectiveSource") {
                 stages.push(StagePayload {
@@ -734,7 +781,10 @@ pub fn read_sealed_entry(
 /// v2 家族（与 [`read_v2_entry_ids`] 的限制一致）。
 pub fn read_all_sealed_entries(conn: &Connection, path: &str) -> Result<Vec<Entry>, SealReadError> {
     let entries_json = read_all_v2_entries_json(conn, path)?;
-    Ok(entries_json.into_iter().map(seal_entry_json_to_model).collect())
+    Ok(entries_json
+        .into_iter()
+        .map(seal_entry_json_to_model)
+        .collect())
 }
 
 #[cfg(test)]
@@ -767,11 +817,24 @@ mod tests {
                 "columns": ["[\"id\"]", "[\"sessionId\"]", "[\"clientRequest\",\"messages\"]"],
                 "entryIds": ["e0", "e1"],
             });
-            conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
+            .unwrap();
 
-            insert_v2_column(&conn, "[\"id\"]", &[0, 1], &[serde_json::json!("e0"), serde_json::json!("e1")]);
-            insert_v2_column(&conn, "[\"sessionId\"]", &[0, 1], &[serde_json::json!("s1"), serde_json::json!("s1")]);
+            insert_v2_column(
+                &conn,
+                "[\"id\"]",
+                &[0, 1],
+                &[serde_json::json!("e0"), serde_json::json!("e1")],
+            );
+            insert_v2_column(
+                &conn,
+                "[\"sessionId\"]",
+                &[0, 1],
+                &[serde_json::json!("s1"), serde_json::json!("s1")],
+            );
             insert_v2_column(
                 &conn,
                 "[\"clientRequest\",\"messages\"]",
@@ -784,7 +847,9 @@ mod tests {
         }
 
         let conn = open_ro(&path);
-        let json0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None).unwrap().unwrap();
+        let json0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(json0["id"], serde_json::json!("e0"));
         assert_eq!(json0["sessionId"], serde_json::json!("s1"));
         assert_eq!(
@@ -792,7 +857,9 @@ mod tests {
             serde_json::json!([{"role": "user", "content": "hi0"}])
         );
 
-        let json1 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 1, None).unwrap().unwrap();
+        let json1 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 1, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(json1["id"], serde_json::json!("e1"));
     }
 
@@ -814,16 +881,31 @@ mod tests {
                 "columns": ["[\"agentId\"]"],
                 "entryIds": ["e0", "e1"],
             });
-            conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
+            .unwrap();
             // 只有 entry 0 有 agentId（稀疏：idx=[0]）。
-            insert_v2_column(&conn, "[\"agentId\"]", &[0], &[serde_json::json!("agent-x")]);
+            insert_v2_column(
+                &conn,
+                "[\"agentId\"]",
+                &[0],
+                &[serde_json::json!("agent-x")],
+            );
         }
         let conn = open_ro(&path);
-        let json0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None).unwrap().unwrap();
+        let json0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(json0["agentId"], serde_json::json!("agent-x"));
-        let json1 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 1, None).unwrap().unwrap();
-        assert!(json1.get("agentId").is_none(), "稀疏列缺失应表现为字段缺席，而非 null");
+        let json1 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 1, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            json1.get("agentId").is_none(),
+            "稀疏列缺失应表现为字段缺席，而非 null"
+        );
     }
 
     #[test]
@@ -844,8 +926,11 @@ mod tests {
                 "columns": ["[\"model\"]"],
                 "entryIds": ["e0", "e1"],
             });
-            conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
+            .unwrap();
 
             let embedded = serde_json::json!({"idx": [0, 1], "vals": [{"resolved": "claude-x"}, {"resolved": "claude-y"}]});
             let compressed = zstd::stream::encode_all(embedded.to_string().as_bytes(), 3).unwrap();
@@ -856,9 +941,13 @@ mod tests {
             .unwrap();
         }
         let conn = open_ro(&path);
-        let json0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None).unwrap().unwrap();
+        let json0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(json0["model"]["resolved"], serde_json::json!("claude-x"));
-        let json1 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 1, None).unwrap().unwrap();
+        let json1 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 1, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(json1["model"]["resolved"], serde_json::json!("claude-y"));
     }
 
@@ -871,16 +960,19 @@ mod tests {
         let session_id = "session-v1-test";
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE sealed_chunk (chunk_key TEXT PRIMARY KEY, blob BLOB NOT NULL);")
-                .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sealed_chunk (chunk_key TEXT PRIMARY KEY, blob BLOB NOT NULL);",
+            )
+            .unwrap();
             // 构造 150 个 entry（跨 2 个 chunk：chunk0 = [0..100)，chunk1 = [100..150)）。
-            let make_entry =
-                |i: usize| serde_json::json!({"id": format!("req_{i}"), "sessionId": session_id, "model": {"resolved": "claude-v1"}});
+            let make_entry = |i: usize| serde_json::json!({"id": format!("req_{i}"), "sessionId": session_id, "model": {"resolved": "claude-v1"}});
             for chunk_index in 0..2 {
                 let start = chunk_index * V1_CHUNK_SIZE;
                 let end = ((chunk_index + 1) * V1_CHUNK_SIZE).min(150);
                 let chunk: Vec<Value> = (start..end).map(make_entry).collect();
-                let compressed = zstd::stream::encode_all(serde_json::to_vec(&chunk).unwrap().as_slice(), 3).unwrap();
+                let compressed =
+                    zstd::stream::encode_all(serde_json::to_vec(&chunk).unwrap().as_slice(), 3)
+                        .unwrap();
                 conn.execute(
                     "INSERT INTO sealed_chunk (chunk_key, blob) VALUES (?1, ?2)",
                     rusqlite::params![v1_chunk_key(session_id, chunk_index), compressed],
@@ -891,11 +983,15 @@ mod tests {
         let conn = open_ro(&path);
 
         // index 0 落在 chunk 0 offset 0。
-        let e0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, Some(session_id)).unwrap().unwrap();
+        let e0 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, Some(session_id))
+            .unwrap()
+            .unwrap();
         assert_eq!(e0["id"], serde_json::json!("req_0"));
 
         // index 105 落在 chunk 1 offset 5。
-        let e105 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 105, Some(session_id)).unwrap().unwrap();
+        let e105 = read_sealed_entry_json(&conn, path.to_str().unwrap(), 105, Some(session_id))
+            .unwrap()
+            .unwrap();
         assert_eq!(e105["id"], serde_json::json!("req_105"));
 
         // 缺少 session_id 时应显式报错，而非 panic 或静默返回 None。
@@ -909,7 +1005,8 @@ mod tests {
         let path = dir.path().join("neither.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE unrelated (x INTEGER);").unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (x INTEGER);")
+                .unwrap();
         }
         let conn = open_ro(&path);
         let err = read_sealed_entry_json(&conn, path.to_str().unwrap(), 0, None).unwrap_err();
@@ -948,7 +1045,10 @@ mod tests {
         assert!(stage_names.contains(&"upstream_response"));
 
         // 未被抽取为 stage 的字段（model）应透传进 scalars。
-        assert_eq!(entry.scalars.get("model"), Some(&serde_json::json!({"resolved": "claude-x"})));
+        assert_eq!(
+            entry.scalars.get("model"),
+            Some(&serde_json::json!({"resolved": "claude-x"}))
+        );
         // 已被抽取的字段不应重复出现在 scalars 里。
         assert!(!entry.scalars.contains_key("clientRequest"));
         assert!(!entry.scalars.contains_key("attempts"));
@@ -970,19 +1070,29 @@ mod tests {
                 "columns": ["[\"id\"]"],
                 "entryIds": ["a", "b", "c"],
             });
-            conn.execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
+            .unwrap();
             insert_v2_column(
                 &conn,
                 "[\"id\"]",
                 &[0, 1, 2],
-                &[serde_json::json!("a"), serde_json::json!("b"), serde_json::json!("c")],
+                &[
+                    serde_json::json!("a"),
+                    serde_json::json!("b"),
+                    serde_json::json!("c"),
+                ],
             );
         }
         let conn = open_ro(&path);
         let entries = read_all_sealed_entries(&conn, path.to_str().unwrap()).unwrap();
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
     }
 
     /// 测试辅助：写入一个 v2「独立 idx 列」的 `sealed_column` 行——把

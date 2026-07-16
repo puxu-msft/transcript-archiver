@@ -27,7 +27,9 @@
 //!   `cargo test --release --test seal_reader_v2_golden_test -- --ignored`
 //!   运行（release build 下每个约数十秒，已验证通过）。
 
-use archiver::db::seal_reader::{read_all_sealed_entries, read_v2_entry_ids, seal_entry_json_to_model};
+use archiver::db::seal_reader::{
+    read_all_sealed_entries, read_v2_entry_ids, seal_entry_json_to_model,
+};
 use rusqlite::Connection;
 
 fn open_ro(path: &std::path::Path) -> Connection {
@@ -37,7 +39,11 @@ fn open_ro(path: &std::path::Path) -> Connection {
 
 /// 结构完整性 + 类型正确性 + 无 panic 的核心断言，供快速/重型两组测试
 /// 共用。
-fn assert_structural_and_type_correct(conn: &Connection, path: &std::path::Path, expected_count: usize) {
+fn assert_structural_and_type_correct(
+    conn: &Connection,
+    path: &std::path::Path,
+    expected_count: usize,
+) {
     let entry_ids = read_v2_entry_ids(conn, path.to_str().unwrap()).expect("读取 entryIds 失败");
     assert_eq!(
         entry_ids.len(),
@@ -46,7 +52,8 @@ fn assert_structural_and_type_correct(conn: &Connection, path: &std::path::Path,
         path.display()
     );
 
-    let entries = read_all_sealed_entries(conn, path.to_str().unwrap()).expect("读取全部 entry 失败");
+    let entries =
+        read_all_sealed_entries(conn, path.to_str().unwrap()).expect("读取全部 entry 失败");
     assert_eq!(
         entries.len(),
         expected_count,
@@ -66,7 +73,8 @@ fn assert_structural_and_type_correct(conn: &Connection, path: &std::path::Path,
 
 #[test]
 fn seal_reader_v2_golden_structural_and_no_panic_small_file() {
-    let path = std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
+    let path =
+        std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
     assert!(path.exists(), "golden 文件缺失: {}", path.display());
     let conn = open_ro(path);
     assert_structural_and_type_correct(&conn, path, 14);
@@ -95,7 +103,8 @@ fn seal_reader_v2_golden_spot_check_known_field_values() {
     // 人工抽查（Phase 4 用 Python 脚本核实过的已知值）：
     // archive-t2-16e7d83e-*.db 的第一个 entry model.resolved 应是
     // "claude-opus-4.8"，且 clientRequest.messages 非空。
-    let path = std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
+    let path =
+        std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
     let conn = open_ro(path);
     let entries = read_all_sealed_entries(&conn, path.to_str().unwrap()).unwrap();
     assert!(!entries.is_empty());
@@ -120,14 +129,18 @@ fn seal_reader_v2_golden_spot_check_known_field_values() {
         .get("messages")
         .and_then(|v| v.as_array())
         .expect("clientRequest.messages 应存在且为数组");
-    assert!(!messages.is_empty(), "第一个 entry 的 clientRequest.messages 不应为空");
+    assert!(
+        !messages.is_empty(),
+        "第一个 entry 的 clientRequest.messages 不应为空"
+    );
 }
 
 /// 补充覆盖：直接用 `seal_entry_json_to_model` 转换真实 JSON（不经过
 /// `read_all_sealed_entries` 的 entryIds 遍历路径），确认类型转换稳健。
 #[test]
 fn seal_entry_json_to_model_handles_real_seal_shapes_without_panicking() {
-    let path = std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
+    let path =
+        std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
     let conn = open_ro(path);
     let entries = read_all_sealed_entries(&conn, path.to_str().unwrap()).unwrap();
     for entry in &entries {

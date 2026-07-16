@@ -42,7 +42,9 @@ pub enum Tier1ReadError {
     #[error(transparent)]
     Seal(#[from] SealReadError),
 
-    #[error("tier1_locator 命中（entry_id={entry_id}, seal_file={seal_file}），但对应 seal 文件不存在或读不到该 entry（数据不一致，可能是 compact 半途中断）")]
+    #[error(
+        "tier1_locator 命中（entry_id={entry_id}, seal_file={seal_file}），但对应 seal 文件不存在或读不到该 entry（数据不一致，可能是 compact 半途中断）"
+    )]
     LocatorTargetMissing { entry_id: String, seal_file: String },
 }
 
@@ -61,7 +63,10 @@ pub struct Tier1Locator {
 /// `tier1-compact` 的实例，如 Phase 0 抽取的 `tests/fixtures/
 /// tier1_small.db`）可能压根没有 `tier1_locator` 表——这不是错误，而是
 /// "从未 compact 过"的正常状态，一律按"未命中"处理（走直读分支）。
-pub fn lookup_locator(conn: &Connection, entry_id: &str) -> Result<Option<Tier1Locator>, Tier1ReadError> {
+pub fn lookup_locator(
+    conn: &Connection,
+    entry_id: &str,
+) -> Result<Option<Tier1Locator>, Tier1ReadError> {
     let has_table: bool = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier1_locator'",
@@ -81,25 +86,32 @@ pub fn lookup_locator(conn: &Connection, entry_id: &str) -> Result<Option<Tier1L
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(row.map(|(session_id, seal_file, index_in_session)| Tier1Locator {
-        session_id,
-        seal_file,
-        index_in_session,
-    }))
+    Ok(
+        row.map(|(session_id, seal_file, index_in_session)| Tier1Locator {
+            session_id,
+            seal_file,
+            index_in_session,
+        }),
+    )
 }
 
 /// 读取一个 TIER-1 entry：先查 `tier1_locator`，命中则转发到 seal 读
 /// 适配层（`seal_dir` 是 `archive-t1-*.db` 所在目录，通常与 `archive.db`
 /// 同目录，镜像上游 `resolveArchiveDir`）；未命中则复用
 /// [`crate::db::hot::read_entry`] 直读 `entry_stages`。
-pub fn read_tier1_entry(conn: &Connection, seal_dir: &std::path::Path, entry_id: &str) -> Result<Entry, Tier1ReadError> {
+pub fn read_tier1_entry(
+    conn: &Connection,
+    seal_dir: &std::path::Path,
+    entry_id: &str,
+) -> Result<Entry, Tier1ReadError> {
     if let Some(locator) = lookup_locator(conn, entry_id)? {
         let seal_path = seal_dir.join(&locator.seal_file);
-        let seal_conn = Connection::open_with_flags(&seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| Tier1ReadError::LocatorTargetMissing {
-                entry_id: entry_id.to_string(),
-                seal_file: locator.seal_file.clone(),
-            })?;
+        let seal_conn =
+            Connection::open_with_flags(&seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| Tier1ReadError::LocatorTargetMissing {
+                    entry_id: entry_id.to_string(),
+                    seal_file: locator.seal_file.clone(),
+                })?;
         let entry = seal_reader::read_sealed_entry(
             &seal_conn,
             seal_path.to_str().unwrap_or_default(),
@@ -145,14 +157,16 @@ mod tests {
 
         // entry "direct1"：未 compact，entry_stages 里还有数据。
         let head1 = serde_json::json!({"foo": "bar"});
-        let head1_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head1).unwrap()[..], 3).unwrap();
+        let head1_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&head1).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, blob_gz) VALUES ('direct1', 'sess-a', ?1)",
             rusqlite::params![head1_bytes],
         )
         .unwrap();
         let stage_payload = serde_json::json!({"c": 3});
-        let stage_bytes = zstd::stream::encode_all(&serde_json::to_vec(&stage_payload).unwrap()[..], 3).unwrap();
+        let stage_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&stage_payload).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entry_stages (entry_id, stage, attempt_index, created_at, blob_gz) VALUES ('direct1', 'client_request', -1, 0, ?1)",
             rusqlite::params![stage_bytes],
@@ -162,7 +176,8 @@ mod tests {
         // entry "compacted1"：已 compact，entry_stages 里没有数据了，
         // tier1_locator 指向 archive-t1-sess-b.db。
         let head2 = serde_json::json!({"meta_only": true});
-        let head2_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head2).unwrap()[..], 3).unwrap();
+        let head2_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&head2).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, blob_gz) VALUES ('compacted1', 'sess-b', ?1)",
             rusqlite::params![head2_bytes],
@@ -189,12 +204,18 @@ mod tests {
             "entryIds": ["compacted1"],
         });
         seal_conn
-            .execute("INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)", [meta.to_string()])
+            .execute(
+                "INSERT INTO sealed_meta (k, v) VALUES ('meta', ?1)",
+                [meta.to_string()],
+            )
             .unwrap();
         for (name, val) in [
             ("[\"id\"]", serde_json::json!("compacted1")),
             ("[\"sessionId\"]", serde_json::json!("sess-b")),
-            ("[\"clientRequest\"]", serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})),
+            (
+                "[\"clientRequest\"]",
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+            ),
         ] {
             let ndjson = format!("{}\n", val);
             let compressed = zstd::stream::encode_all(ndjson.as_bytes(), 3).unwrap();

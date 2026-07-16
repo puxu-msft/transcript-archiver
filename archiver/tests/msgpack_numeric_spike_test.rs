@@ -31,13 +31,12 @@
 use serde_json::Value;
 
 fn assert_roundtrips_exactly(label: &str, json_str: &str) {
-    let original: Value = serde_json::from_str(json_str).unwrap_or_else(|e| {
-        panic!("{label}: 输入 JSON 解析失败: {json_str} ({e})")
-    });
-    let bytes = rmp_serde::to_vec(&original)
-        .unwrap_or_else(|e| panic!("{label}: msgpack 编码失败: {e}"));
-    let roundtripped: Value = rmp_serde::from_slice(&bytes)
-        .unwrap_or_else(|e| panic!("{label}: msgpack 解码失败: {e}"));
+    let original: Value = serde_json::from_str(json_str)
+        .unwrap_or_else(|e| panic!("{label}: 输入 JSON 解析失败: {json_str} ({e})"));
+    let bytes =
+        rmp_serde::to_vec(&original).unwrap_or_else(|e| panic!("{label}: msgpack 编码失败: {e}"));
+    let roundtripped: Value =
+        rmp_serde::from_slice(&bytes).unwrap_or_else(|e| panic!("{label}: msgpack 解码失败: {e}"));
 
     assert_eq!(
         original, roundtripped,
@@ -57,7 +56,10 @@ fn msgpack_roundtrip_int_one_vs_float_one_preserves_type_distinction() {
     let float_bytes = rmp_serde::to_vec(&float_one).unwrap();
     let int_back: Value = rmp_serde::from_slice(&int_bytes).unwrap();
     let float_back: Value = rmp_serde::from_slice(&float_bytes).unwrap();
-    assert_ne!(int_back, float_back, "1 与 1.0 经 msgpack 往返后仍应保持类型区分");
+    assert_ne!(
+        int_back, float_back,
+        "1 与 1.0 经 msgpack 往返后仍应保持类型区分"
+    );
 }
 
 #[test]

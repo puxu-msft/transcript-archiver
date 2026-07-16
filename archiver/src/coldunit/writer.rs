@@ -2,16 +2,9 @@
 //! （`crate::dedup`）+ 单元抽取（`crate::model::message`）+ sse 列式
 //! （`crate::sse`）落盘成一个自包含的 SQLite 冷单元文件。
 //!
-//! **v2 架构（plan.md §5.1 v2 决策）**：manifest（entry 的 ref 结构）与
-//! sse 事件列不再平铺成未压缩关系行（v1 的问题：128 万行 `manifest_ref`
-//! + 34.6 万行 `sse_event`，把去重核已坍缩的重复又以「引用行」形式存
-//! 回来，AC2 压缩比只有 2.35×），而是像 `object_block` 一样——每个
-//! entry 的 ref 结构/sse 事件列编码成 msgpack 帧，累积到阈值再整体 zstd
-//! 压缩落 `manifest_block`/`sse_block`，用 `manifest_locator`/
-//! `sse_locator` 记录 `entry_id → (block_id, offset, length)`。
+//! **v2 架构（plan.md §5.1 v2 决策）**：manifest（entry 的 ref 结构）与 sse 事件列不再平铺成未压缩关系行（v1 的问题：128 万行 `manifest_ref` + 34.6 万行 `sse_event`，把去重核已坍缩的重复又以「引用行」形式存回来，AC2 压缩比只有 2.35×），而是像 `object_block` 一样——每个 entry 的 ref 结构/sse 事件列编码成 msgpack 帧，累积到阈值再整体 zstd 压缩落 `manifest_block`/`sse_block`，用 `manifest_locator`/`sse_locator` 记录 `entry_id → (block_id, offset, length)`。
 //!
-//! **Phase 2 出口接口**（冻结，供 Phase 3/4 依赖，见 `write_cold_unit`/
-//! `crate::coldunit::reader::read_cold_unit` 的函数签名）。
+//! **Phase 2 出口接口**（冻结，供 Phase 3/4 依赖，见 `write_cold_unit`/`crate::coldunit::reader::read_cold_unit` 的函数签名）。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,17 +13,18 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 use crate::coldunit::blocks::BlockLocator;
-use crate::coldunit::codec::{compress_block, decompress_block, BlockCodecError};
+use crate::coldunit::codec::{BlockCodecError, compress_block, decompress_block};
 use crate::coldunit::entry_block_buffer::EntryBlockBuffer;
-use crate::coldunit::format::{self, FormatError, DEFAULT_BLOCK_THRESHOLD_BYTES};
+use crate::coldunit::format::{self, DEFAULT_BLOCK_THRESHOLD_BYTES, FormatError};
 use crate::coldunit::manifest_model::{
-    EntryManifest, EntrySseEvents, ManifestAuxEntry, ManifestRefEntry, ManifestStageEntry, SseEventEntry,
+    EntryManifest, EntrySseEvents, ManifestAuxEntry, ManifestRefEntry, ManifestStageEntry,
+    SseEventEntry,
 };
 use crate::dedup::hasher::canonical_msgpack;
 use crate::dedup::object_pool::{FlushedReader, InsertOutcome, ObjectPool};
 use crate::ledger::SourceTier;
-use crate::model::message::{extract_units, UnitKind};
 use crate::model::Entry;
+use crate::model::message::{UnitKind, extract_units};
 use crate::normalize::strip_volatile;
 use crate::sse::{extract_sse_columns, should_inline_raw};
 
@@ -51,7 +45,9 @@ pub enum WriteError {
     )]
     HashCollisionDetected { kind: UnitKind },
 
-    #[error("单个 stage 内出现了多处 sseEvents（当前实现假设每个 (entry, attempt) 至多一处，见 writer.rs 模块文档已知限制）：entry_id={entry_id}, stage={stage}")]
+    #[error(
+        "单个 stage 内出现了多处 sseEvents（当前实现假设每个 (entry, attempt) 至多一处，见 writer.rs 模块文档已知限制）：entry_id={entry_id}, stage={stage}"
+    )]
     MultipleSseOccurrencesUnsupported { entry_id: String, stage: String },
 
     #[error("manifest/sse msgpack 编码失败: {0}")]
@@ -113,7 +109,10 @@ struct SqliteFlushedReader<'a> {
 }
 
 impl<'a> FlushedReader for SqliteFlushedReader<'a> {
-    fn read_flushed_bytes(&mut self, locator: BlockLocator) -> Result<Vec<u8>, crate::dedup::object_pool::FlushedReadError> {
+    fn read_flushed_bytes(
+        &mut self,
+        locator: BlockLocator,
+    ) -> Result<Vec<u8>, crate::dedup::object_pool::FlushedReadError> {
         let block_bytes = self.cache.get_or_load(locator.block_id, self.conn)?;
         let start = locator.offset as usize;
         let end = start + locator.length as usize;
@@ -287,7 +286,11 @@ impl SessionWriter {
 
     /// 写入一个 entry（含其 head_payload 作为一个伪 stage `__head__` +
     /// 全部真实 stage + aux facet + `scalars` 整体标量）。
-    pub fn write_entry(&mut self, entry: &Entry, source_tier: SourceTier) -> Result<(), WriteError> {
+    pub fn write_entry(
+        &mut self,
+        entry: &Entry,
+        source_tier: SourceTier,
+    ) -> Result<(), WriteError> {
         self.source_bytes += estimate_entry_source_bytes(entry);
 
         let started_at = entry.scalars.get("started_at").and_then(|v| v.as_i64());
@@ -347,8 +350,12 @@ impl SessionWriter {
         }
 
         for stage in &entry.stages {
-            let (manifest_stage, sse) =
-                self.process_stage_payload(&entry.id, &stage.stage, stage.attempt_index, &stage.payload)?;
+            let (manifest_stage, sse) = self.process_stage_payload(
+                &entry.id,
+                &stage.stage,
+                stage.attempt_index,
+                &stage.payload,
+            )?;
             manifest_stages.push(manifest_stage);
             if let Some(sse) = sse {
                 pending_sse.push(sse);
@@ -357,7 +364,8 @@ impl SessionWriter {
 
         let mut manifest_aux = Vec::with_capacity(entry.aux.len());
         for aux in &entry.aux {
-            let obj_id = self.insert_unit(UnitKind::Aux, &serde_json::Value::String(aux.text.clone()))?;
+            let obj_id =
+                self.insert_unit(UnitKind::Aux, &serde_json::Value::String(aux.text.clone()))?;
             manifest_aux.push(ManifestAuxEntry {
                 source: aux.source.clone(),
                 obj_id,
@@ -408,7 +416,11 @@ impl SessionWriter {
                 array_key: unit.array_key.clone(),
                 ref_index: unit.ref_index as i64,
                 obj_id,
-                overlay: if overlay.is_empty() { None } else { Some(overlay) },
+                overlay: if overlay.is_empty() {
+                    None
+                } else {
+                    Some(overlay)
+                },
             });
         }
 
@@ -444,10 +456,7 @@ impl SessionWriter {
                 let extra_json = if col.extra.is_empty() {
                     None
                 } else {
-                    Some(
-                        serde_json::to_string(&col.extra)
-                            .expect("serde_json::Map 序列化不应失败"),
-                    )
+                    Some(serde_json::to_string(&col.extra).expect("serde_json::Map 序列化不应失败"))
                 };
 
                 events.push(SseEventEntry {
@@ -490,7 +499,11 @@ impl SessionWriter {
     /// 插入一个去重单元：canonical 化 → 哈希 → 查重（含完整字节比对）→
     /// 若是新内容则追加进对应 kind 的累积缓冲区；若缓冲区达到 flush
     /// 阈值则立即压缩落盘。返回 `obj_id`（v2 整数代理键）。
-    fn insert_unit(&mut self, kind: UnitKind, value: &serde_json::Value) -> Result<i64, WriteError> {
+    fn insert_unit(
+        &mut self,
+        kind: UnitKind,
+        value: &serde_json::Value,
+    ) -> Result<i64, WriteError> {
         let outcome = {
             let mut reader = SqliteFlushedReader {
                 conn: &self.conn,
@@ -500,13 +513,20 @@ impl SessionWriter {
         };
 
         let obj_id = match outcome {
-            InsertOutcome::Inserted { obj_id, .. } | InsertOutcome::Deduplicated { obj_id, .. } => obj_id,
+            InsertOutcome::Inserted { obj_id, .. } | InsertOutcome::Deduplicated { obj_id, .. } => {
+                obj_id
+            }
             InsertOutcome::HashCollision { .. } => {
-                return Err(WriteError::HashCollisionDetected { kind })
+                return Err(WriteError::HashCollisionDetected { kind });
             }
         };
 
-        if self.object_pool.buffers_mut().buffer_mut(kind).should_flush() {
+        if self
+            .object_pool
+            .buffers_mut()
+            .buffer_mut(kind)
+            .should_flush()
+        {
             self.flush_object_kind(kind)?;
         }
 
@@ -522,7 +542,11 @@ impl SessionWriter {
     /// 追加过的哈希列表」（O(本批次对象数)），而不是扫描整个
     /// `DedupTable`（O(session 至今全部唯一对象数)）。
     fn flush_object_kind(&mut self, kind: UnitKind) -> Result<(), WriteError> {
-        let (raw_bytes, to_flush) = self.object_pool.buffers_mut().buffer_mut(kind).take_buffer();
+        let (raw_bytes, to_flush) = self
+            .object_pool
+            .buffers_mut()
+            .buffer_mut(kind)
+            .take_buffer();
         if raw_bytes.is_empty() {
             return Ok(());
         }
@@ -564,7 +588,11 @@ impl SessionWriter {
 
     /// 把一个 entry 的 [`EntryManifest`] 编码成 msgpack 帧，追加进
     /// `manifest_buffer`；达到阈值则立即 flush。
-    fn append_entry_manifest(&mut self, entry_id: &str, manifest: &EntryManifest) -> Result<(), WriteError> {
+    fn append_entry_manifest(
+        &mut self,
+        entry_id: &str,
+        manifest: &EntryManifest,
+    ) -> Result<(), WriteError> {
         let bytes = rmp_serde::to_vec(manifest).map_err(WriteError::ManifestEncode)?;
         self.manifest_buffer.append(entry_id.to_string(), &bytes);
         if self.manifest_buffer.should_flush() {
@@ -689,13 +717,7 @@ fn source_tier_str(tier: SourceTier) -> &'static str {
     }
 }
 
-/// 粗略估算一个 entry 的源字节数（用于压缩比统计分母）：head blob 的
-/// canonical msgpack 长度 + 全部 stage payload 的 canonical msgpack 长度
-/// + 全部 aux 文本长度。这是一个近似值（不是原始 zstd blob 的精确字节数，
-/// 那个数字调用方——若需要——可从 `entries_v2.blob_gz`/`entry_stages.blob_gz`
-/// 的 `LENGTH()` 直接查库获得，更贴近“现状磁盘占用”口径；这里的口径是
-/// “解压后的逻辑字节数”，用于观察去重前后的逻辑膨胀比，两者含义不同，
-/// Phase 2 收尾的真实压缩比验收采用查库口径，见集成测试）。
+/// 粗略估算一个 entry 的源字节数（用于压缩比统计分母）：head blob 的 canonical msgpack 长度 + 全部 stage payload 的 canonical msgpack 长度 + 全部 aux 文本长度。这是一个近似值（不是原始 zstd blob 的精确字节数，那个数字调用方——若需要——可从 `entries_v2.blob_gz`/`entry_stages.blob_gz` 的 `LENGTH()` 直接查库获得，更贴近"现状磁盘占用"口径；这里的口径是"解压后的逻辑字节数"，用于观察去重前后的逻辑膨胀比，两者含义不同，Phase 2 收尾的真实压缩比验收采用查库口径，见集成测试）。
 fn estimate_entry_source_bytes(entry: &Entry) -> u64 {
     let mut total = canonical_msgpack(&entry.head_payload).len() as u64;
     for stage in &entry.stages {

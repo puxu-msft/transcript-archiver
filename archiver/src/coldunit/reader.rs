@@ -20,12 +20,12 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::coldunit::codec::{decompress_block, BlockCodecError};
+use crate::coldunit::codec::{BlockCodecError, decompress_block};
 use crate::coldunit::format::{self, FormatError};
 use crate::coldunit::manifest_model::EntryManifest;
 use crate::model::message::rebuild_from_skeleton;
-use crate::normalize::{apply_overlay, ApplyOverlayError};
-use crate::sse::{rebuild_sse_events, SseEventColumnar};
+use crate::normalize::{ApplyOverlayError, apply_overlay};
+use crate::sse::{SseEventColumnar, rebuild_sse_events};
 
 #[derive(Debug, Error)]
 pub enum ReadError {
@@ -142,10 +142,10 @@ impl BoundedBlockCache {
             )?;
             let decompressed = decompress_block(&compressed)?;
 
-            if self.entries.len() >= self.capacity {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.entries.remove(&evicted);
-                }
+            if self.entries.len() >= self.capacity
+                && let Some(evicted) = self.order.pop_front()
+            {
+                self.entries.remove(&evicted);
             }
             self.entries.insert(block_id, decompressed);
             self.order.push_back(block_id);
@@ -188,7 +188,10 @@ pub fn read_cold_unit(path: impl AsRef<Path>) -> Result<AssembledSession, ReadEr
     for entry in &mut reader {
         entries.push(entry?);
     }
-    Ok(AssembledSession { session_id, entries })
+    Ok(AssembledSession {
+        session_id,
+        entries,
+    })
 }
 
 /// **Phase 2 复核 major 1 修复**：逐 entry 流式重建的迭代器，任意时刻只有
@@ -258,17 +261,23 @@ impl ColdUnitEntryReader {
 
         let manifest = read_entry_manifest(&self.conn, &entry_id, &mut self.caches)?;
 
-        let scalars_value = read_object_value(&self.conn, manifest.scalars_obj_id, &mut self.caches)?;
+        let scalars_value =
+            read_object_value(&self.conn, manifest.scalars_obj_id, &mut self.caches)?;
         let scalars = match scalars_value {
             Value::Object(map) => map,
-            _ => return Err(ReadError::ScalarsNotObject { entry_id: entry_id.clone() }),
+            _ => {
+                return Err(ReadError::ScalarsNotObject {
+                    entry_id: entry_id.clone(),
+                });
+            }
         };
 
         let mut head_payload = Value::Null;
         let mut stages = Vec::new();
 
         for manifest_stage in &manifest.stages {
-            let payload = rebuild_stage_payload(&self.conn, &entry_id, manifest_stage, &mut self.caches)?;
+            let payload =
+                rebuild_stage_payload(&self.conn, &entry_id, manifest_stage, &mut self.caches)?;
             if manifest_stage.stage == "__head__" {
                 head_payload = payload;
             } else {
@@ -384,7 +393,11 @@ fn rebuild_stage_payload(
         caches,
     )?;
 
-    Ok(rebuild_from_skeleton(&skeleton, &units_by_key, &sse_by_pointer))
+    Ok(rebuild_from_skeleton(
+        &skeleton,
+        &units_by_key,
+        &sse_by_pointer,
+    ))
 }
 
 /// 读取一个 (entry_id, stage, attempt_index) 对应的 sse 事件列（若存在）：
@@ -416,7 +429,9 @@ fn read_sse_events_for_stage(
         return Ok(HashMap::new());
     };
 
-    let block_bytes = caches.sse_blocks.get_or_decompress(conn, "sse_block", block_id)?;
+    let block_bytes = caches
+        .sse_blocks
+        .get_or_decompress(conn, "sse_block", block_id)?;
     let start = offset as usize;
     let end = start + length as usize;
     let slice = &block_bytes[start..end];
@@ -465,7 +480,11 @@ fn read_sse_events_for_stage(
 
 /// 按 `obj_id` 从 `object_index` 定位、从对应 `object_block` 惰性解压出
 /// 该对象的 canonical msgpack 字节，再解码回 `serde_json::Value`。
-fn read_object_value(conn: &Connection, obj_id: i64, caches: &mut BlockCaches) -> Result<Value, ReadError> {
+fn read_object_value(
+    conn: &Connection,
+    obj_id: i64,
+    caches: &mut BlockCaches,
+) -> Result<Value, ReadError> {
     let (block_id, offset, length): (i64, i64, i64) = conn
         .query_row(
             "SELECT block_id, offset, length FROM object_index WHERE obj_id = ?1",
@@ -474,7 +493,9 @@ fn read_object_value(conn: &Connection, obj_id: i64, caches: &mut BlockCaches) -
         )
         .map_err(|_| ReadError::MissingObject { obj_id })?;
 
-    let block_bytes = caches.object_blocks.get_or_decompress(conn, "object_block", block_id)?;
+    let block_bytes = caches
+        .object_blocks
+        .get_or_decompress(conn, "object_block", block_id)?;
     let start = offset as usize;
     let end = start + length as usize;
     let slice = &block_bytes[start..end];

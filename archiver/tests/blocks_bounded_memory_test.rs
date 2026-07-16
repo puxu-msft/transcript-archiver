@@ -99,8 +99,13 @@ fn writing_a_large_synthetic_session_keeps_peak_memory_bounded() {
     // 仍通过 `.into_iter()` 走流式接口，与生产路径（`db::hot::read_entry`
     // 逐条读取）保持同一套调用契约，避免测试和生产代码走不同的接口
     // 形状。
-    let handle = write_cold_unit(&path, "synthetic_session", entries.into_iter(), SourceTier::Hot)
-        .expect("write_cold_unit should succeed on synthetic large session");
+    let handle = write_cold_unit(
+        &path,
+        "synthetic_session",
+        entries,
+        SourceTier::Hot,
+    )
+    .expect("write_cold_unit should succeed on synthetic large session");
 
     let after_hwm = read_vm_hwm_kb();
 
@@ -137,7 +142,9 @@ fn writing_a_large_synthetic_session_keeps_peak_memory_bounded() {
             "VmHWM 增量 {delta_kb}KB 超出合理上限，分块策略可能未生效（内存可能未随缓冲阈值封顶）"
         );
     } else {
-        println!("警告：/proc/self/status 不可用（非 Linux 环境？），跳过内存峰值断言，仅做功能性验证");
+        println!(
+            "警告：/proc/self/status 不可用（非 Linux 环境？），跳过内存峰值断言，仅做功能性验证"
+        );
     }
 }
 
@@ -155,8 +162,13 @@ fn read_cold_unit_entries_streams_and_matches_read_cold_unit_results() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streaming_read.db");
-    write_cold_unit(&path, "synthetic_session", entries.into_iter(), SourceTier::Hot)
-        .expect("write_cold_unit should succeed");
+    write_cold_unit(
+        &path,
+        "synthetic_session",
+        entries,
+        SourceTier::Hot,
+    )
+    .expect("write_cold_unit should succeed");
 
     // 一次性物化版本作为地面真值。
     let whole = read_cold_unit(&path).expect("read_cold_unit should succeed");
@@ -169,7 +181,8 @@ fn read_cold_unit_entries_streams_and_matches_read_cold_unit_results() {
 
     let mut streamed_count = 0usize;
     for (idx, entry_result) in reader.enumerate() {
-        let streamed_entry = entry_result.unwrap_or_else(|e| panic!("流式读取第 {idx} 个 entry 失败: {e}"));
+        let streamed_entry =
+            entry_result.unwrap_or_else(|e| panic!("流式读取第 {idx} 个 entry 失败: {e}"));
         let whole_entry = whole
             .entries
             .iter()
@@ -232,10 +245,16 @@ fn edge_case_boundary_values_survive_full_coldunit_pipeline() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("edge_case.db");
-    write_cold_unit(&path, "edge_case_session", std::iter::once(entry.clone()), SourceTier::Hot)
-        .expect("write_cold_unit should succeed");
+    write_cold_unit(
+        &path,
+        "edge_case_session",
+        std::iter::once(entry.clone()),
+        SourceTier::Hot,
+    )
+    .expect("write_cold_unit should succeed");
 
-    let assembled = archiver::coldunit::reader::read_cold_unit(&path).expect("read_cold_unit should succeed");
+    let assembled =
+        archiver::coldunit::reader::read_cold_unit(&path).expect("read_cold_unit should succeed");
     assert_eq!(assembled.entries.len(), 1);
     let assembled_entry = &assembled.entries[0];
     let assembled_stage = &assembled_entry.stages[0];
@@ -252,6 +271,8 @@ fn edge_case_boundary_values_survive_full_coldunit_pipeline() {
         "1 与 1.0 经完整冷单元往返后仍应保持类型区分"
     );
     let nfc = assembled_edge_cases["nfc_e_acute"].as_str().unwrap();
-    let nfd = assembled_edge_cases["nfd_e_plus_combining_acute"].as_str().unwrap();
+    let nfd = assembled_edge_cases["nfd_e_plus_combining_acute"]
+        .as_str()
+        .unwrap();
     assert_ne!(nfc, nfd, "NFC/NFD 不应在冷单元往返后被归一化坍缩");
 }

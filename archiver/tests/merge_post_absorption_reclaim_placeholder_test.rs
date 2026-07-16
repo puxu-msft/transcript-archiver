@@ -20,12 +20,16 @@
 use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::connection::open_readonly;
 use archiver::ledger::SourceTier;
-use archiver::merge::{collect_session_entries, MergeSources};
+use archiver::merge::{MergeSources, collect_session_entries};
 use rusqlite::Connection;
 
 const SESSION_ID: &str = "sess-reclaim-placeholder";
 
-fn make_entries_v2_db(dir: &std::path::Path, filename: &str, entries: &[(&str, i64)]) -> std::path::PathBuf {
+fn make_entries_v2_db(
+    dir: &std::path::Path,
+    filename: &str,
+    entries: &[(&str, i64)],
+) -> std::path::PathBuf {
     let path = dir.join(filename);
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -36,7 +40,8 @@ fn make_entries_v2_db(dir: &std::path::Path, filename: &str, entries: &[(&str, i
     .unwrap();
     for (id, started_at) in entries {
         let head = serde_json::json!({"marker": id});
-        let head_bytes = zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
+        let head_bytes =
+            zstd::stream::encode_all(&serde_json::to_vec(&head).unwrap()[..], 3).unwrap();
         conn.execute(
             "INSERT INTO entries_v2 (id, session_id, started_at, blob_gz) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![id, SESSION_ID, started_at, head_bytes],

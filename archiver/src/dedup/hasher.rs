@@ -24,7 +24,8 @@ pub type ContentHash = [u8; 32];
 /// `BTreeMap` 实现，天然 canonical），因此这里**不需要**像
 /// `analyze.py::canon()` 那样手写一次递归重排——序列化时天然有序。
 pub fn canonical_msgpack(value: &Value) -> Vec<u8> {
-    rmp_serde::to_vec(value).expect("serde_json::Value 序列化到 msgpack 不应失败（无自定义 Serialize impl，无 IO）")
+    rmp_serde::to_vec(value)
+        .expect("serde_json::Value 序列化到 msgpack 不应失败（无自定义 Serialize impl，无 IO）")
 }
 
 /// 计算一个去重单元（已 canonical 化的 msgpack 字节）的 sha256 摘要。
