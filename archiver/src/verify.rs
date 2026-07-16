@@ -33,14 +33,17 @@
 //! 唯一的对外入口就是「完整跑一遍」，调用方（[`crate::delete`]）只能
 //! 得到「通过」或「带错误详情的失败」两种结果，没有第三条路径。
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::coldunit::reader::{AssembledEntry, ReadError, read_cold_unit_entries};
 use crate::db::hot::{self, HotReadError};
+use crate::db::seal_reader::{self, SealReadError};
+use crate::db::tier1::{self, Tier1ReadError};
 use crate::model::Entry;
 
 /// 两个 JSON 值是否 canonical 相等。
@@ -177,6 +180,20 @@ pub enum VerifyError {
         source: HotReadError,
     },
 
+    #[error("读取 TIER-1 源 entry 失败（entry_id={entry_id}）: {source}")]
+    Tier1EntryRead {
+        entry_id: String,
+        #[source]
+        source: Tier1ReadError,
+    },
+
+    #[error("读取 TIER-2 seal 源 entry 失败（entry_id={entry_id}）: {source}")]
+    SealEntryRead {
+        entry_id: String,
+        #[source]
+        source: SealReadError,
+    },
+
     #[error(
         "entry {entry_id} 全字段（scalars+head_payload+stages+aux）重建后与源不 canonical 相等: {detail}"
     )]
@@ -189,6 +206,21 @@ pub enum VerifyError {
         session_id: String,
         expected: usize,
         actual: usize,
+    },
+
+    #[error(
+        "entry_id={entry_id} 在冷单元里出现，但在全部已提供的源（HOT/TIER-1/TIER-2）里都找不到——source_tier 标记与实际来源不一致，或调用方未提供覆盖该 entry 来源的连接"
+    )]
+    EntryNotFoundInAnySource { entry_id: String },
+
+    #[error(
+        "TIER-2 seal 文件打开失败（entry_id={entry_id}, seal_file={seal_file}）: {source}"
+    )]
+    SealFileOpen {
+        entry_id: String,
+        seal_file: String,
+        #[source]
+        source: rusqlite::Error,
     },
 }
 
@@ -210,16 +242,60 @@ pub struct VerifyReport {
 /// 「数量对得上」，防止冷单元漏收 entry 却在逐个比对时因为找不到源而
 /// 误判为「通过」——必须反向也校验一次「源里有多少，冷单元里也读出了
 /// 多少」）。
+///
+/// **单源快捷方式**：本函数内部委托给 [`verify_cold_unit_against_sources`]
+/// （只提供 `hot` 一个来源），保留供 hot-only session（未合并、未跨层的
+/// 完整 session）的既有调用方（`crate::delete`）继续使用，不强制它们
+/// 立刻改用多源接口。
 pub fn verify_cold_unit_against_source(
     cold_unit_path: &Path,
     source_conn: &Connection,
     session_id: &str,
 ) -> Result<VerifyReport, VerifyError> {
-    let expected_ids: Vec<String> = {
-        let mut stmt = source_conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
-        stmt.query_map([session_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    verify_cold_unit_against_sources(
+        cold_unit_path,
+        &VerifySources {
+            hot: Some(source_conn),
+            tier1: None,
+            tier2_seal_files: Vec::new(),
+        },
+        session_id,
+    )
+}
+
+/// 多源校验的输入：HOT 连接 / TIER-1（连接 + `archive-t1-*.db` 所在目录）/
+/// TIER-2 seal 文件路径列表，三者均可选——与 [`crate::merge::MergeSources`]
+/// 保持同构（Phase 5 A 块：merged 冷单元的期望集是三层并集，逐 entry 按
+/// 其实际来源分派读取，而非假设单源）。
+#[derive(Default)]
+pub struct VerifySources<'a> {
+    pub hot: Option<&'a Connection>,
+    pub tier1: Option<(&'a Connection, &'a Path)>,
+    pub tier2_seal_files: Vec<std::path::PathBuf>,
+}
+
+/// **Phase 5 A 块（多源 verify，阻断 merged 回收）**：泛化
+/// [`verify_cold_unit_against_source`] 为多源——期望集 = HOT ∪ TIER-1 ∪
+/// TIER-2（三层 `entries_v2`/seal `entryIds` 并集），逐 entry 按其**实际
+/// 来源**分派到 [`hot::read_entry`]/[`tier1::read_tier1_entry`]/
+/// [`seal_reader::read_sealed_entry`]，而不是只查一个 conn 的
+/// `entries_v2`。Merged 冷单元（`SourceTier::Merged`）的 entry 是三层
+/// 并集，单源 verify 必然因为「源里查不到」而报
+/// [`VerifyError::SourceEntryRead`]/`EntryCountMismatch`——merged 单元
+/// 因此永远过不了删源第二闸门。hot-only session（`sources.tier1`/
+/// `tier2_seal_files` 均为空）退化为原单源路径（逐 entry 只会命中 HOT
+/// 分支，行为与旧实现完全一致）。
+///
+/// **内存有界**：与单源版本一样，冷单元一侧用流式
+/// [`read_cold_unit_entries`] 迭代器；源一侧对每个 entry 只按需打开/查询
+/// 一次（HOT/TIER-1 是索引查询，TIER-2 seal 是流式行定位，见
+/// `db::seal_reader` 模块文档），不会一次性把整层数据物化。
+pub fn verify_cold_unit_against_sources(
+    cold_unit_path: &Path,
+    sources: &VerifySources,
+    session_id: &str,
+) -> Result<VerifyReport, VerifyError> {
+    let expected_ids = collect_expected_ids(sources, session_id)?;
     let expected_count = expected_ids.len();
 
     let reader =
@@ -236,12 +312,7 @@ pub fn verify_cold_unit_against_source(
                 source,
             })?;
 
-        let source_entry = hot::read_entry(source_conn, &assembled.entry_id).map_err(|source| {
-            VerifyError::SourceEntryRead {
-                entry_id: assembled.entry_id.clone(),
-                source,
-            }
-        })?;
+        let source_entry = read_entry_from_any_source(sources, &assembled.entry_id, session_id)?;
 
         let source_value = entry_to_canonical_value(&source_entry);
         let assembled_value = assembled_to_canonical_value(&assembled);
@@ -266,6 +337,155 @@ pub fn verify_cold_unit_against_source(
 
     Ok(VerifyReport {
         checked_entry_count,
+    })
+}
+
+/// 收集 `session_id` 在三层的期望 entry_id 并集（去重，供
+/// [`verify_cold_unit_against_sources`] 校验「数量对得上」）。三层理论上
+/// 互斥（同 [`crate::merge`] 的假设），这里用 `HashMap` 去重只是防御性的
+/// （若真的重叠，按遇到顺序保留，不影响「并集大小」这个校验目的）。
+fn collect_expected_ids(
+    sources: &VerifySources,
+    session_id: &str,
+) -> Result<Vec<String>, VerifyError> {
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    let mut ids = Vec::new();
+
+    if let Some(hot_conn) = sources.hot {
+        let mut stmt = hot_conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
+        let hot_ids = stmt
+            .query_map([session_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in hot_ids {
+            if seen.insert(id.clone(), ()).is_none() {
+                ids.push(id);
+            }
+        }
+    }
+
+    if let Some((tier1_conn, _seal_dir)) = sources.tier1 {
+        // TIER-1 `entries_v2` 与 HOT 同 schema——即使 heavy stage 数据已被
+        // compact 搬到独立 seal 文件，索引行本身仍留在 `entries_v2` 里
+        // （`db::tier1` 模块文档），这条查询同样覆盖 compact/未 compact
+        // 两种情况。
+        let mut stmt = tier1_conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
+        let tier1_ids = stmt
+            .query_map([session_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in tier1_ids {
+            if seen.insert(id.clone(), ()).is_none() {
+                ids.push(id);
+            }
+        }
+    }
+
+    for seal_path in &sources.tier2_seal_files {
+        let seal_conn =
+            Connection::open_with_flags(seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let path_str = seal_path.to_str().unwrap_or_default();
+        let tier2_ids = seal_reader::read_v2_entry_ids(&seal_conn, path_str).map_err(|source| {
+            VerifyError::SealEntryRead {
+                entry_id: String::new(),
+                source,
+            }
+        })?;
+        for id in tier2_ids {
+            if seen.insert(id.clone(), ()).is_none() {
+                ids.push(id);
+            }
+        }
+    }
+
+    Ok(ids)
+}
+
+/// 按实际来源读取一个 entry：先 HOT（若提供且命中），再 TIER-1（若提供且
+/// 命中，转发到 [`tier1::read_tier1_entry`]，内部自动分派直读/locator
+/// 分支），再 TIER-2（遍历提供的 seal 文件，找到含该 entry_id 的那个，按
+/// 其在 `entryIds` 里的位置转发到 [`seal_reader::read_sealed_entry`]）。
+/// 全部来源都未命中则返回
+/// [`VerifyError::EntryNotFoundInAnySource`]（never-swallow-errors：明确
+/// 报「哪个 entry、找遍了哪些来源都没有」，而不是静默跳过或误判为
+/// 「通过"）。
+fn read_entry_from_any_source(
+    sources: &VerifySources,
+    entry_id: &str,
+    session_id: &str,
+) -> Result<Entry, VerifyError> {
+    if let Some(hot_conn) = sources.hot {
+        let exists: bool = hot_conn
+            .query_row(
+                "SELECT 1 FROM entries_v2 WHERE id = ?1",
+                [entry_id],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if exists {
+            return hot::read_entry(hot_conn, entry_id).map_err(|source| {
+                VerifyError::SourceEntryRead {
+                    entry_id: entry_id.to_string(),
+                    source,
+                }
+            });
+        }
+    }
+
+    if let Some((tier1_conn, seal_dir)) = sources.tier1 {
+        let exists: bool = tier1_conn
+            .query_row(
+                "SELECT 1 FROM entries_v2 WHERE id = ?1",
+                [entry_id],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if exists {
+            return tier1::read_tier1_entry(tier1_conn, seal_dir, entry_id).map_err(|source| {
+                VerifyError::Tier1EntryRead {
+                    entry_id: entry_id.to_string(),
+                    source,
+                }
+            });
+        }
+    }
+
+    for seal_path in &sources.tier2_seal_files {
+        let seal_conn = Connection::open_with_flags(
+            seal_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|source| VerifyError::SealFileOpen {
+            entry_id: entry_id.to_string(),
+            seal_file: seal_path.display().to_string(),
+            source,
+        })?;
+        let path_str = seal_path.to_str().unwrap_or_default();
+        let entry_ids = seal_reader::read_v2_entry_ids(&seal_conn, path_str).map_err(|source| {
+            VerifyError::SealEntryRead {
+                entry_id: entry_id.to_string(),
+                source,
+            }
+        })?;
+        if let Some(index_in_session) = entry_ids.iter().position(|id| id == entry_id) {
+            let entry = seal_reader::read_sealed_entry(
+                &seal_conn,
+                path_str,
+                index_in_session,
+                Some(session_id),
+            )
+            .map_err(|source| VerifyError::SealEntryRead {
+                entry_id: entry_id.to_string(),
+                source,
+            })?;
+            return entry.ok_or_else(|| VerifyError::EntryNotFoundInAnySource {
+                entry_id: entry_id.to_string(),
+            });
+        }
+    }
+
+    Err(VerifyError::EntryNotFoundInAnySource {
+        entry_id: entry_id.to_string(),
     })
 }
 
