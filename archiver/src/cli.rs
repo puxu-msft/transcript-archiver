@@ -36,6 +36,7 @@ use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 
 use crate::coldunit::writer::{write_cold_unit, write_cold_unit_with_source_bytes};
+use crate::config::Config;
 use crate::db::connection::{self, ConnectionError};
 use crate::db::hot::{HotEntryReader, HotReadError, list_entry_ids_for_session};
 use crate::db::seal_reader::{self, SealReadError};
@@ -43,6 +44,9 @@ use crate::db::tier1::Tier1ReadError;
 use crate::delete::{self, DeleteError, MergedDeleteSources};
 use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceTier};
 use crate::merge::{self, MergeError, MergeSources};
+use crate::memory_pressure::{
+    MemoryPressureError, MemoryPressureGate, MemoryPressureMonitor,
+};
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
 use crate::verify::{IntegrityError, IntegrityReport, VerifyError};
 
@@ -190,7 +194,7 @@ pub enum Command {
         cutoff_ms: i64,
         /// 冷单元输出目录（每 session 一个文件，文件名为
         /// `<session_id>.db`）。
-        #[arg(long)]
+        #[arg(long, default_value = "archive")]
         cold_unit_dir: PathBuf,
         /// 显式确认删除源数据（FR5 删除三/四闸门中的「显式确认」）。
         /// 省略则只写冷单元 + 校验，不删源——这是 CLI 层面的默认安全
@@ -217,7 +221,7 @@ pub enum Command {
 
     /// 列出 ledger 记录的当前状态（按 session_id 排序），供审计/排查。
     LedgerStatus {
-        #[arg(long)]
+        #[arg(long, default_value = "archive/archiver-ledger.db")]
         ledger_db: PathBuf,
     },
 
@@ -229,10 +233,11 @@ pub enum Command {
         hot_db: PathBuf,
         #[arg(long)]
         tier1_db: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, default_value = "archive")]
         cold_unit_dir: PathBuf,
+        /// ledger 文件路径。省略则用 `<cold_unit_dir>/archiver-ledger.db`。
         #[arg(long)]
-        ledger_db: PathBuf,
+        ledger_db: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         confirm: bool,
     },
@@ -253,10 +258,11 @@ pub enum Command {
         /// TIER-2 seal 文件所在目录（通常与 `tier1_db` 同目录）。
         #[arg(long)]
         tier2_dir: PathBuf,
-        #[arg(long)]
+        #[arg(long, default_value = "archive")]
         cold_unit_dir: PathBuf,
+        /// ledger 文件路径。省略则用 `<cold_unit_dir>/archiver-ledger.db`。
         #[arg(long)]
-        ledger_db: PathBuf,
+        ledger_db: Option<PathBuf>,
         /// 显式确认跨层删除源数据（危险操作红线：只应对拷贝传
         /// `--confirm`）。省略则只写冷单元 + 多源校验，不删除任何源。
         #[arg(long, default_value_t = false)]
@@ -404,6 +410,9 @@ pub enum PipelineError {
 
     #[error("创建并行线程池失败（--jobs 参数不合法或系统资源不足）: {0}")]
     ThreadPool(#[from] rayon::ThreadPoolBuildError),
+
+    #[error("内存压力守卫停止当前 session: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
 }
 
 /// `dry-run` 子命令的一次运行报告：按冷却谓词选出的每个 session 各一条
@@ -497,6 +506,8 @@ pub fn run_archive(
     let mut deleted_session_ids = Vec::new();
     let mut skipped_already_done_session_ids = Vec::new();
     let mut observability = Vec::new();
+    let pressure_monitor =
+        MemoryPressureMonitor::system(Config::default().memory_pressure);
 
     let target_state = if confirm {
         LedgerState::Deleted
@@ -505,6 +516,7 @@ pub fn run_archive(
     };
 
     for session_id in &selection.selected_session_ids {
+        pressure_monitor.ensure_not_critical()?;
         // **幂等重入判据**：ledger 已记录该 session 达到本次运行的目标
         // 状态（或更靠后），跳过实际工作——不重新写冷单元、不重新校验/
         // 删源。这是 NFR6 的核心：进程被杀后重跑，已完成的 session 不
@@ -999,6 +1011,9 @@ pub enum LegacyArchiveError {
 
     #[error("创建并行线程池失败（--jobs 参数不合法或系统资源不足）: {0}")]
     ThreadPool(#[from] rayon::ThreadPoolBuildError),
+
+    #[error("内存压力守卫停止当前 legacy session: {0}")]
+    MemoryPressure(#[from] MemoryPressureError),
 }
 
 /// 一个 legacy/split session 吸收的可观测报告。
@@ -1157,8 +1172,11 @@ pub fn run_archive_legacy(
     let mut processed_session_ids = Vec::new();
     let mut skipped_already_done_session_ids = Vec::new();
     let mut session_reports = Vec::new();
+    let pressure_monitor =
+        MemoryPressureMonitor::system(Config::default().memory_pressure);
 
     for session_id in &worklist {
+        pressure_monitor.ensure_not_critical()?;
         if ledger.has_reached(session_id, target_state)? {
             skipped_already_done_session_ids.push(session_id.clone());
             continue;

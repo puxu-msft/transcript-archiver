@@ -105,6 +105,7 @@ fn main() -> anyhow::Result<()> {
             ledger_db,
             confirm,
         } => {
+            let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
             let report = run_resume(
                 &hot_db,
                 tier1_db.as_deref(),
@@ -128,6 +129,7 @@ fn main() -> anyhow::Result<()> {
             confirm,
             jobs,
         } => {
+            let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
             let jobs = jobs.unwrap_or_else(default_parallel_jobs);
             println!("archive-legacy: 并行度 --jobs={jobs}（默认 min(CPU 核数, 4)，大 session 较多/内存紧张时应显式调低）");
             let (report, failures) = run_archive_legacy_parallel(
