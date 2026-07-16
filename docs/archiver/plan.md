@@ -486,20 +486,30 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 ## 12. merge-archive（增量合并冷单元归档,2026-07-16 新增）
 
-**状态：已完成**（2026-07-16）。实现见 `archiver/src/{merge_archive,cli,main}.rs`；测试见 `archiver/src/merge_archive.rs`（6 个单测）+ `archiver/tests/merge_archive_cli_test.rs`（2 个 CLI 端到端测试）；`cargo test`（126 个非 ignore 测试，含新增 8 个）全绿，`cargo clippy --all-targets` 零 warning。
+**状态：已完成（含 2026-07-16 内存 bug 修复）**。实现见 `archiver/src/{merge_archive,cli,main,coldunit/reader}.rs`；测试见 `archiver/src/merge_archive.rs`（6 个单测）+ `archiver/tests/{merge_archive_cli_test,merge_archive_memory_bound_test}.rs`（2 个 CLI 端到端测试 + 1 个内存有界回归测试）；`cargo test` 全绿，`cargo clippy --all-targets` 零 warning。
 
 **动机**:同一 session 可能被多次归档(如从 history.db 首跑 + 从移走的 history-v2 再跑),产生多份冷单元。实测同一 session_id 的两份冷单元 **entry_id 完全不相交**(322 vs 1445,是同一 session 历史的不同片段)、**对象 hash 有大量共享**(9006 个)。因内容寻址,合并是**无损且省空间**的并集,不该用「分两目录」这种防覆盖 hack。
 
 **实现要点**:
 - 新增 `AssembledEntry → Entry`（及 `AssembledStage → StagePayload`）的 `From` 转换（`coldunit/reader.rs`）。字段逐一核对：`entry_id→id`/`session_id`/`scalars`/`head_payload` 直接搬运，`stages: Vec<AssembledStage>` 逐条转换（`stage`/`attempt_index`/`payload` 三字段完全对齐），`aux` 两侧类型相同直接搬运——**无字段丢失**，属于纯粹的表示层转换。往返无损单测 `coldunit::reader::tests::assembled_entry_to_entry_roundtrip_is_lossless`：构造含 scalars/stage/sse/aux 的 Entry → 写冷单元 → 读回 → 转回 Entry → 与源 `entries_canonical_eq` 比较。
-- 新增 `src/merge_archive.rs`：`run_merge_archive(sources, dest, jobs)` 枚举全部 source 目录的 `<session_id>.db`（排除 `archiver-ledger.db`），跨 session 用 rayon 线程池并行（复用 `cli::run_archive_parallel` 的单 session 失败不中止整批模式，失败汇总进 `Vec<SessionFailure>`）；单 session 内用 `read_cold_unit_entries` 流式读每份冷单元 → 转 `Entry` → 按 `entry_id` 去重（**直接复用** `merge::entries_content_equal`，改为 `pub(crate)` 导出，不重新实现 canonical 比较；冲突显式报 `ConflictingDuplicateEntry`）→ 按 `merge::started_at_of`（同样 `pub(crate)` 导出复用）排序 → `write_cold_unit` 写 dest（内容寻址去重自动坍缩共享对象）。
+- **两遍流式合并**（`src/merge_archive.rs`，见下方「内存 bug 修复」）：`build_merge_plan` 只读各来源冷单元 `manifest_entry` 元数据（不展开内容）构建调度计划；`write_merged_session` 按计划顺序逐条随机访问展开一个 entry → 立即喂给 `SessionWriter::write_entry` → drop。entry_id 去重（**复用** `merge::entries_content_equal`，改为 `pub(crate)` 导出）+ 内容冲突显式报 `ConflictingDuplicateEntry`；排序键复用 `merge::started_at_of`（同样 `pub(crate)` 导出）。
 - **dest 已存在同名冷单元的处理（kick-off §4 的开放问题，本实现选择"幂等纳入"）**：若 dest 已有该 session 的冷单元，先把旧文件 rename 为临时名、连同其它 source 一起参与本次合并（旧内容视为一个额外的"冷单元来源"），成功后删除临时文件；失败则把旧文件 rename 回原位，不丢失数据。这样重复合并同一批 source 幂等（不产生重复 entry），追加新 source 目录再合并也能正确并入已有 dest 内容。
 - ledger 合并：`merge_ledgers(sources, dest_ledger_path)` 把各 source 的 `archiver-ledger.db` 记录写入 dest ledger，按 `ledger::state_rank`（同样改为 `pub(crate)` 复用）取状态更完整的一份；这是独立于冷单元合并的辅助步骤（冷单元合并不依赖 ledger 内容判断幂等，只看 dest 是否已有同名文件 + ledger `has_reached(ArchivedNotDeleted)` 短路优化）。
-- **内存有界**：单 session 内只需记住"已见 entry_id → merged 下标"的 `HashMap`（千级 entry、几十字节/条，可忽略）；不同 session 完全独立，不跨 session 累积状态；不把所有 session 的所有 entry 一次性物化。
 - CLI 子命令 `merge-archive --source <dir>（可多次）--dest <dir> [--jobs N]`（`cli.rs`/`main.rs`），`--ledger-db` 未单独暴露——ledger 路径固定为 `<dest>/archiver-ledger.db`（与 `archive`/`archive-legacy` 子命令的默认约定一致），如需自定义可在后续迭代按需求补充。
 - **危险性**：只读 source（含 dest 里已有的旧冷单元）+ 只写 dest；**不删除任何 source 文件**——合并后是否删除 source 由用户手动决定，代码不做任何删除。
 
-**TDD 覆盖**：往返无损（1）；`merges_disjoint_entry_id_cold_units_into_union`（并集 + 对象共享去重 + verify-integrity 通过）；`conflicting_content_across_sources_is_rejected_not_silently_overwritten`；`merging_same_source_twice_is_idempotent`；`multiple_sessions_are_merged_independently`；`ledgers_merge_keeps_more_advanced_state`；CLI 端到端 `merge_archive_cli_merges_two_sources_into_dest`/`merge_archive_cli_rerun_is_idempotent`。
+**2026-07-16 内存 bug 修复（真实合并 OOM）**：
+
+- **现象**：用初版实现合并真实 `~/.local/share/copilot-api/{cold_units,cold_units_v2}`（64 session 并集），小 session 均成功（39/64），但遇到大 session（如 `1a1428a4`：322+1445 entry；或 81MB 压缩冷单元）时，即便 `--jobs 1` 也把内存从 8G 吸到 <500MB 触发 OOM 守卫。
+- **根因**：初版 `collect_and_merge_session`（已删除）用 `read_cold_unit_entries` 逐条读出**完全展开**的 `AssembledEntry`（去重被逆转，大 session 展开内容可达 GB 级），把整个 session 的全部展开内容 `merged.push()` 进一个 `Vec`，再整体 `sort_by_key`、再整体交给 `write_cold_unit`——峰值内存 = 整 session 展开内容，与 session 大小成正比。「entry_id 去重只需一个 `HashMap<entry_id, usize>`」这句话只描述了去重表本身的大小，展开的 entry 内容本身从未被流式处理过，这才是 OOM 的真正根因。
+- **修法（两遍流式，与 coordinator 提出的方案一致）**：
+  1. **第一遍**（`build_merge_plan`，只读元数据）：新增 `coldunit::reader::read_cold_unit_entry_metadata`，只 `SELECT entry_id, session_id, started_at FROM manifest_entry`，不经过 `read_cold_unit_entries`、不展开任何 stage/object 内容。构建按 entry_id 去重、按 started_at 排序的调度计划 `Vec<PlannedEntry>`（只含元数据，几十字节/条）。
+  2. **冲突检查（仅对重复 entry_id，on-demand）**：只有当某 entry_id 在多个 source 都出现时，才用新增的 `ColdUnitEntryReader::read_entry_by_id`（随机访问单条展开）分别读那几个 entry 做 `entries_content_equal` 比较，用完立即丢弃；正常情况下（entry_id 不相交）这一步几乎不触发。
+  3. **第二遍**（`write_merged_session`，逐 entry 流式）：按调度计划顺序，对每一项调用 `read_entry_by_id` 读**一个** `AssembledEntry` → 转 `Entry` → 直接驱动 `coldunit::writer::SessionWriter`（`create`/`write_entry`/`finish`，而非 `write_cold_unit`——第二遍的随机访问读取本身可能失败，需要完整 `Result` 错误传播，不能用一个假设"读取不会失败"的 `IntoIterator<Item = Entry>` 适配器）→ 该 entry 在循环体末尾被 drop。峰值内存 = 一个 entry 的展开内容 + 元数据调度计划（小）+ 每个参与合并的 source 各自一份 `ColdUnitEntryReader`（内部只是定位表 + 固定大小的 block/解码缓存，不含内容），与 session 大小无关。
+- **回归测试**：`tests/merge_archive_memory_bound_test.rs::merging_large_synthetic_session_keeps_peak_memory_bounded`——两个独立子进程（`std::env::current_exe()` 重新执行自身 + 环境变量传参，避免同进程内 `VmHWM` 历史峰值互相污染）各自构造一组合成 session：entry 数量相差 10 倍（小组 500/source、大组 5000/source），单 entry 内容大小不变（消除"单 entry 展开尺寸"这个无关变量，只测"entry 数量"这一根因维度）。断言大组的 VmHWM 增量不超过小组的 8 倍（本仓库 debug 构建实测约 6 倍；`--release` 更大规模——800/8000 entry×200KB，320MB→3.2GB 合并总量——实测仅涨约 10%）。
+- **验证**：`cargo test`（含新测试）全绿；`cargo clippy --all-targets` 零 warning；合并语义不变（entry 集合=并集、内容冲突仍报错、`verify-integrity` 通过），未改动去重核/冷单元格式。
+
+**TDD 覆盖**：往返无损（1）；`merges_disjoint_entry_id_cold_units_into_union`（并集 + 对象共享去重 + verify-integrity 通过）；`conflicting_content_across_sources_is_rejected_not_silently_overwritten`；`merging_same_source_twice_is_idempotent`；`multiple_sessions_are_merged_independently`；`ledgers_merge_keeps_more_advanced_state`；CLI 端到端 `merge_archive_cli_merges_two_sources_into_dest`/`merge_archive_cli_rerun_is_idempotent`；内存有界回归 `merging_large_synthetic_session_keeps_peak_memory_bounded`。
 
 **未采纳/已知限制**：`--ledger-db` 自定义路径未暴露为 CLI 参数（record-not-adopted：非本次 kick-off 硬性要求，dest 固定路径已覆盖当前用例，若后续需要自定义可平移复用 `archive` 子命令的同款 `Option<PathBuf>` 参数模式）。
 
