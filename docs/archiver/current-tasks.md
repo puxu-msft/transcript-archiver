@@ -70,6 +70,17 @@ Spec/Plan 定稿,Phase 0-5 实现 + 终审收尾 3 项(AC7 接通/幂等窗口/A
 - 完整收尾文档(用户已选):同步 spec.md/plan.md 状态为完成;写 docs/archiver/ARCH.md(架构现状:crate 结构、冷单元格式、数据流);CHANGELOG;归档 exp/ 实验;更新 Claude 记忆。
 - 已知非阻塞项:v1 sealed_chunk seal 无 entry_id 列举能力(现网无 v1 实例,已记录)。
 
+## 新增:孤儿 entry 归档路径(`archive-orphans`,2026-07-16)
+
+`session_select.rs` 此前显式排除 `session_id IS NULL OR session_id=''` 的孤儿 entry(留言「留给未来单独的孤儿 entry 处理路径」)。history-v2 实测有 709 条孤儿(521 completed + 147 failed + 41 aborted,22.8MB),是没有 session 跟踪的真实请求,不应永久归不了档。已补齐:
+
+- `session_select::select_cold_orphan_entry_ids` + `NULL_SESSION_CONTAINER_ID`(合成容器 session_id,仅用于冷单元文件名/`cold_meta`,**不覆盖**每个孤儿 entry 自己的 `session_id`——`SessionWriter::write_entry` 写入 `manifest_entry` 的是 `entry.session_id` 本身,已核实无损)。
+- `verify::verify_cold_unit_against_source_for_entry_ids`(期望集合由调用方直接给,孤儿场景无法按 `session_id` 反查)。
+- `delete::dry_run_orphans` / `delete::delete_orphan_entries`(同款四闸门,谓词换成 `session_id IS NULL OR session_id=''`)。
+- CLI `archive-orphans --hot-db --cutoff-ms [--cold-unit-dir] [--confirm] [--ledger-db]`,ledger 幂等 key 用容器 id。
+- 测试:`tests/archive_orphans_test.rs`(dry-run/confirm 删源/幂等重放/空 fixture 优雅报 0)+ `delete.rs`/`session_select.rs` 单元测试。全量 `cargo test`(126+ 单测 + 全部集成测试)与 `cargo clippy --all-targets -- -D warnings` 均干净。
+- 范围:目前只处理 HOT 侧孤儿;TIER-1/TIER-2 孤儿吸收留待未来扩展(若现网无此类残留则非阻塞)。
+
 ## 环境注意
 
 - 权威上游源码:`/home/xp/src/copilot-api-js`(**不是** refs/caozhiyuan-copilot-api 那个第三方 fork)。
