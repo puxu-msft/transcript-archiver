@@ -214,8 +214,19 @@ pub struct LedgerStore {
 impl LedgerStore {
     /// 打开（或创建）ledger sqlite 文件，建表（`CREATE TABLE IF NOT
     /// EXISTS`，幂等）。
+    ///
+    /// **跨 session 并行编排（多线程归档）**：每个 worker 线程各自调用
+    /// `LedgerStore::open` 打开**自己的**连接（`rusqlite::Connection`
+    /// 不是 `Sync`，无法跨线程共享同一个连接），多个连接并发写同一个
+    /// ledger sqlite 文件。为此这里显式启用 `journal_mode = WAL`（允许
+    /// 一个写者与多个读者并发，且比默认 rollback-journal 模式对短事务
+    /// 更宽容）+ `busy_timeout`（写锁冲突时重试等待而不是立即
+    /// `SQLITE_BUSY`），让多线程各自开连接这件事本身不需要额外的
+    /// 进程内互斥锁。
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, LedgerError> {
         let conn = Connection::open(path.as_ref())?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(LEDGER_SCHEMA_SQL)?;
         Ok(Self { conn })
     }

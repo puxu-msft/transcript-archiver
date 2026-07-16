@@ -1,8 +1,8 @@
 //! CLI 入口，薄封装：解析参数、分派子命令、把内部错误转成友好的进程退出。
 
 use archiver::cli::{
-    Cli, Command, run_archive, run_archive_legacy, run_dry_run, run_ledger_status, run_resume,
-    run_status, run_verify_integrity,
+    Cli, Command, default_parallel_jobs, run_archive_legacy_parallel, run_archive_parallel,
+    run_dry_run, run_ledger_status, run_resume, run_status, run_verify_integrity,
 };
 use clap::Parser;
 
@@ -46,25 +46,36 @@ fn main() -> anyhow::Result<()> {
             cold_unit_dir,
             confirm,
             ledger_db,
+            jobs,
         } => {
             let ledger_db = ledger_db.unwrap_or_else(|| cold_unit_dir.join("archiver-ledger.db"));
-            let report = run_archive(
+            let jobs = jobs.unwrap_or_else(default_parallel_jobs);
+            println!("archive: 并行度 --jobs={jobs}（默认 min(CPU 核数, 4)，大 session 较多/内存紧张时应显式调低）");
+            let (report, failures) = run_archive_parallel(
                 &hot_db,
                 tier1_db.as_deref(),
                 cutoff_ms,
                 &cold_unit_dir,
                 confirm,
                 &ledger_db,
+                jobs,
             )?;
             println!(
-                "archive: 已写冷单元 {} 个 session，已删除 {} 个 session，{} 个因幂等重入被跳过，{} 个因跨层分裂被排除",
+                "archive: 已写冷单元 {} 个 session，已删除 {} 个 session，{} 个因幂等重入被跳过，{} 个因跨层分裂被排除，{} 个失败",
                 report.archived_session_ids.len(),
                 report.deleted_session_ids.len(),
                 report.skipped_already_done_session_ids.len(),
-                report.excluded_split_session_ids.len()
+                report.excluded_split_session_ids.len(),
+                failures.len(),
             );
             for obs in &report.observability {
                 println!("  {obs}");
+            }
+            if !failures.is_empty() {
+                println!("失败的 session（未中止整批，已跳过，可对 ledger 状态重跑恢复）:");
+                for failure in &failures {
+                    println!("  {failure}");
+                }
             }
             if !confirm {
                 println!("（未传 --confirm，仅写冷单元 + 校验，未删除任何源数据）");
@@ -115,19 +126,24 @@ fn main() -> anyhow::Result<()> {
             cold_unit_dir,
             ledger_db,
             confirm,
+            jobs,
         } => {
-            let report = run_archive_legacy(
+            let jobs = jobs.unwrap_or_else(default_parallel_jobs);
+            println!("archive-legacy: 并行度 --jobs={jobs}（默认 min(CPU 核数, 4)，大 session 较多/内存紧张时应显式调低）");
+            let (report, failures) = run_archive_legacy_parallel(
                 &hot_db,
                 &tier1_db,
                 &tier2_dir,
                 &cold_unit_dir,
                 &ledger_db,
                 confirm,
+                jobs,
             )?;
             println!(
-                "archive-legacy: 处理 {} 个遗留/分裂 session（{} 个因幂等重入被跳过）",
+                "archive-legacy: 处理 {} 个遗留/分裂 session（{} 个因幂等重入被跳过，{} 个失败）",
                 report.processed_session_ids.len(),
-                report.skipped_already_done_session_ids.len()
+                report.skipped_already_done_session_ids.len(),
+                failures.len(),
             );
             for r in &report.session_reports {
                 println!(
@@ -143,6 +159,12 @@ fn main() -> anyhow::Result<()> {
                     r.collisions,
                     r.deleted,
                 );
+            }
+            if !failures.is_empty() {
+                println!("失败的 session（未中止整批，已跳过，可对 ledger 状态重跑恢复）:");
+                for failure in &failures {
+                    println!("  {failure}");
+                }
             }
             if !confirm {
                 println!("（未传 --confirm，仅写冷单元 + 多源校验，未删除任何源数据/seal 文件）");
