@@ -737,7 +737,7 @@ fn archive_one_session_isolated(
         let ids = list_entry_ids_for_session(&read_conn, session_id)?;
         let entry_count = ids.len();
         let entries_iter = ids.into_iter().map(|id| {
-            read_entry(&read_conn, &id).unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
+            crate::db::hot::read_entry(&read_conn, &id).unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
         });
 
         let handle = write_cold_unit(&cold_path, session_id, entries_iter, SourceTier::Hot)
@@ -774,6 +774,7 @@ fn archive_one_session_isolated(
             unique_object_count: handle.stats.unique_object_count,
             collisions: handle.stats.collisions,
             elapsed_ms: elapsed.as_millis(),
+            delete_elapsed_ms: None,
             vm_hwm_delta_kb,
         });
     }
@@ -895,6 +896,7 @@ pub fn run_archive_parallel(
         skipped_already_done_session_ids: skipped_already_done_session_ids.into_inner().unwrap(),
         excluded_split_session_ids: selection.excluded_split_session_ids,
         observability: observability.into_inner().unwrap(),
+        batch_maintenance_elapsed_ms: None,
     };
     Ok((report, failures.into_inner().unwrap()))
 }
