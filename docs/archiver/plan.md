@@ -6,6 +6,8 @@
 - 依据源码：`copilot-api-js/src/lib/history/`（尤其 `sqlite/schema.ts`、`sqlite/serialize.ts`、`sqlite/tier2-archive.ts`、`sqlite/tier1-migrate.ts`、`sqlite/tier1-compact.ts`、`sqlite/write.ts`、`normalize-message.ts`）
 - 口径：本文只谈 **how**（文件、步骤、依赖、测试、风险、验收）。目标/验收标准的权威定义在 spec；本文的验收判据均以 `AC#`/`FR#`/`NFR#` 编号引用 spec，不重复造词。
 
+> **2026-07-16 内存验收修订**：本文历史段落中的“≤4GB RSS”是旧 AC5 口径，已由 spec 的运行时压力守卫取代。现行标准组合 MemAvailable、cgroup v2 余量和 memory PSI，elevated 自动降载/清缓存，critical 安全中止且不删源；RSS 仅记录，不设跨机器固定 GiB 上限。
+
 ## 0. 阅读现状后的关键澄清（非 gating，仅记录供实现参考）
 
 在读 `copilot-api-js` 源码后发现两处 spec 未展开的实现细节，记录在此，均**不改变 spec 的目标/验收边界**，只是 FR7「TIER-1 读取」的具体子情形：
@@ -156,7 +158,7 @@ archiver/
 | e6ffc6de | 750 | 48.9s | 20.84MB | 39.16× | 229.09× | ~0MB（复用同进程） |
 | aca9db5c | 615 | 45.3s | 23.51MB | 30.54× | 185.32× | ~0MB |
 
-**整体（aggregate）压缩比 = 26.85×**（三 session 冷单元总字节 / 三 session 现状磁盘 zstd blob 总字节），达标 AC2 的 ≥20×（spec 已注明「对照 PoC 45.6× 留安全边际」）。AC5：单 session 耗时最长 48.9s，远低于 5 分钟上限；内存峰值增量最高 ~278MB，远低于 4GB 上限。碰撞数全部为 0（NFR1）。易失标记归一 A/B 定量对照：`1a1428a4` message kind 剥离前唯一对象数 4927 → 剥离后 3546，收益 **28.0%**，与 `fork-structure-findings.md` 剥离前后 cas 4765→3385（理论收益 ~29.0%）高度吻合。
+**整体（aggregate）压缩比 = 26.85×**（三 session 冷单元总字节 / 三 session 现状磁盘 zstd blob 总字节），达标 AC2 的 ≥20×（spec 已注明「对照 PoC 45.6× 留安全边际」）。AC5 历史实测：单 session 耗时最长 48.9s，内存峰值增量最高 ~278MB；当时据此通过旧 4GB 口径，现只保留为 RSS 观测数据。碰撞数全部为 0（NFR1）。易失标记归一 A/B 定量对照：`1a1428a4` message kind 剥离前唯一对象数 4927 → 剥离后 3546，收益 **28.0%**，与 `fork-structure-findings.md` 剥离前后 cas 4765→3385（理论收益 ~29.0%）高度吻合。
 
 > **Phase 2 复核（2026-07-15，第二轮）：1 blocker + 2 major + 3 minor，已全部修复**：
 > 1. **BLOCKER — `entries_v2` 标量列永久丢失**（违反 G3/FR1/NFR1）：v2 初版只把 `started_at`/`ended_at`/`model`/`status` 4 个标量镜像进 `manifest_entry` 索引列（供审计），`Entry.scalars` 的其余 ~31 列（input_tokens/output_tokens/cache_read/cache_creation/reasoning_tokens/usage_normalized/stop_reason/duration_ms/client_stream_open_ms/prev_req_id 等诊断标量 + DAG 父指针）从未持久化到任何可重建位置，`AssembledEntry` 也没有对应字段接住——删源后这些标量会永久丢失，且旧版 roundtrip 测试恰好没有比较 `scalars` 字段，构成"假绿"。**修复**：新增 `UnitKind::Scalars`，把 `Entry.scalars` 整体（canonical化后）作为一个去重单元持久化，`EntryManifest.scalars_obj_id` 记录其 obj_id；`AssembledEntry` 新增 `scalars: Map<String, Value>` 字段，reader 读回时回填；roundtrip 测试升级为全字段独立地面真值对比（见下）。
@@ -229,7 +231,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 3. `tests/object_pool_incremental_test.rs`：断言去重表是增量维护（插入 N 个对象，内存/时间复杂度不因为已插入对象数增长而对新插入产生 O(N) 全表扫描——用 `HashMap<[u8;32], BlockLocator>` 实现，O(1) 插入/查找，测试断言用大 N（如 10 万条含 5 万重复）跑在合理时间内，而非真的做复杂度证明，作为回归护栏）。
 4. `tests/coldunit_roundtrip_test.rs`（核心）：对 `tests/fixtures/hot_small.db` 的每个 session，走「Phase 1 Entry 解析 → Phase 2 去重 → 写冷单元 → 读冷单元重建 → 与源 canonical 比较」全链路，断言逐 stage canonical 相等、碰撞数为 0。
 5. 边界 fixture（承接 Phase 1 的 `edge_cases.json`）：把边界 case 塞进一个假 session 走一遍完整冷单元往返，断言类型等价保持、不做文本/数值归一化（AC1 的边界 fixture 要求）。
-6. `tests/blocks_bounded_memory_test.rs`：构造一个人工大 session（例如生成 5000 条含大量重复内容的合成 message，总原始 JSON 若干十 MB），跑 dedup+写冷单元，用 `tests/support/mem_probe.rs`（读 `/proc/self/status` 的 `VmHWM` 或用 `jemalloc`/`dhat` 之类，选一个轻量方案，Linux 下 `/proc/self/status` 足够且零依赖）断言峰值内存不随合成数据总量线性暴涨到「全量加载」的量级（不是精确验证 4GB 上限——那是 AC5 对真实大 session 的验收，本阶段只做「分块策略确实生效」的回归护栏）。
+6. `tests/blocks_bounded_memory_test.rs`：构造一个人工大 session（例如生成 5000 条含大量重复内容的合成 message，总原始 JSON 若干十 MB），跑 dedup+写冷单元，用 `/proc/self/status` 的 `VmHWM` 断言峰值不随总量线性暴涨到「全量加载」量级；这是趋势护栏，真实大 session 由 MemAvailable/cgroup/PSI 压力基准验收。
 7. 用 `analyze.py` 的口径在 `tests/fixtures` 或抽样真实大 session 上跑对照，人工核对压缩比量级与 PoC 报告接近（非自动化断言，作为阶段收尾的人工核查项，AC2 的真正自动化验收留到 Phase 2 收尾对真实 top-3 session 跑一次集成检查，见下）。
 
 **内存策略**（NFR2/R2，本阶段最关键的非功能约束）：
@@ -356,9 +358,9 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 **clippy 清零**：`cargo clippy --all-targets` 从约 32 条降到 0（useless_conversion/collapsible_if/doc_lazy_continuation/doc_overindented_list_items/should_implement_trait，其中 `UnitKind::from_str` 改名为 `parse_str` 避免与 `std::str::FromStr` 语义混淆）。
 
-**AC5 端到端基准（本 Phase 实测发现并修复一个真实 bug）**：`tests/ac5_e2e_benchmark.rs`（`#[ignore]`，`cargo test --release --test ac5_e2e_benchmark -- --ignored --nocapture` 手动跑）对真实 top-3 session（`1a1428a4`/`e6ffc6de`/`aca9db5c`，17.5GB 真实 `history.db` 只读抽取子集到 tempdir 私有拷贝，全程不碰真实文件，已用 `sqlite3` 核对抽取前后真实库字节数/行数一致）跑完整流水线（select→写→强制verify→确认删除→ledger）。**首次运行发现**：`cli::run_archive` 原实现先把整个 session 的 `Entry` collect 进 `Vec` 再传给 `write_cold_unit`（其签名本是 `IntoIterator` 流式消费接口，Phase 2 冻结），导致 1445-entry 高度重叠会话把 VmHWM 顶到 9.4GB（超出 AC5 4GB 上限约 2 倍）——孤立路径基准（`top3_sessions_benchmark.rs`）测的是 `write_cold_unit` 本身，测不出这个"调用方提前物化"的集成层 bug，印证了 §9 表格"只信孤立路径数字会漏掉集成开销回归"的预判。**修复**：改用惰性 `Iterator`（`ids.into_iter().map(read_entry)`）。**修复后实测**：总耗时 540.8s（3 session 合计，预算 3×5min=900s）；单 session 耗时 40.3s~67.3s（均远低于 5min）；VmHWM 增量 359.2MB（远低于 4GB，第二/三 session 复用同进程增量为 0）；压缩比 117.65×/185.41×/231.05×；碰撞数全部 0；三个 session 均正确到达 `Deleted` 状态。AC5 达标。
+**AC5 端到端基准（本 Phase 实测发现并修复一个真实 bug）**：`tests/ac5_e2e_benchmark.rs` 对真实 top-3 跑完整流水线。首次运行发现调用方先把整个 session `collect` 进 `Vec`，把 VmHWM 顶到 9.4GB 并导致 OOM；孤立 writer 基准仍是绿色。改用惰性 iterator 后，历史实测总耗时 540.8s、VmHWM 增量 359.2MB。9.4GB 与 359.2MB 均保留为回归证据；现行验收按运行时压力和 workload-scaled amplification，不使用固定 4GB 门槛。
 
-**AC 达标情况汇总（终审复核修复前的初版评估，已被下方「终审复核修复」章节更新覆盖）**：AC1（语义等价，Phase 2）、AC2（压缩比≥20×，Phase 2）、AC3（dry-run/VACUUM，Phase 3）、AC4（四闸门+ledger可从中断点重入，Phase 3+5）、AC5（端到端≤5min/≤4GB，本 Phase 实测达标）均已达标。AC7 当时的评估**有误**（见下）；AC6 当时确实未落地（见下）。
+**AC 达标情况汇总（终审复核修复前的历史初版评估，已被下方章节和本文顶部的内存验收修订覆盖）**：AC1（语义等价，Phase 2）、AC2（压缩比≥20×，Phase 2）、AC3（dry-run/VACUUM，Phase 3）、AC4（四闸门+ledger可从中断点重入，Phase 3+5）当时评估达标；AC5 当时仍使用现已废止的固定 4GB 口径。AC7 当时的评估**有误**（见下）；AC6 当时确实未落地（见下）。
 
 ---
 
@@ -389,7 +391,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 - **AC2**（压缩比≥20×）：达标，Phase 2 落地，聚合压缩比 26.85×。
 - **AC3**（dry-run/VACUUM）：达标，Phase 3 落地。
 - **AC4**（四闸门+ledger可从中断点重入）：达标——Phase 3 落地四闸门，Phase 5 E 块落地 ledger 持久化，本轮 major #2 修复补齐了"删源提交与 ledger 推进之间的中断窗口"这个此前未覆盖的具体重入场景，`delete_idempotency_window_test.rs` 端到端验证。
-- **AC5**（端到端≤5min/≤4GB）：达标，`ac5_e2e_benchmark.rs` 真实数据实测（540.8s/359.2MB，三 session 合计）。
+- **AC5**（端到端≤5min + 运行时内存压力守卫）：达标；固定 4GB RSS 标准已废止，真实数据基准继续记录 VmHWM，并断言未进入 critical 压力。
 - **AC6**（完整性校验命令）：达标（本轮补齐），`verify-integrity` CLI + `verify_integrity_test.rs` 验证「损坏一个 block→报错」。
 - **AC7**（遗留吸收+跨层合并+吸收后回收）：**达标（本轮修复前实际不达标，只是集成测试层面看似覆盖，真正的 CLI 端到端入口此前缺失）**——`archive-legacy` 命令 + `archive_legacy_e2e_test.rs` 用真实 golden seal 文件验证了从枚举到回收的完整链路，这是本次终审复核最重要的发现：**AC 达标不能只看"底层机制是否被集成测试覆盖"，必须确认存在真实可调用的端到端入口**。
 
@@ -441,7 +443,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 6. `tests/idempotent_resume_test.rs`（核心）：`archived-not-deleted` 后进程被杀,重跑不重复写、继续走到 `deleted`、与一次性跑完等价。对 delete 与吸收两条路径各测。
 7. `tests/observability_test.rs`：报告含压缩比/去重率/碰撞数/耗时/内存峰值字段。
 8. CLI 收尾:`status` 列状态、`resume` 推进中间态。
-9. **`tests/e2e_ac5_benchmark`（AC5 端到端复核）**：对真实 top-3 session 跑一次**完整流水线**(select→写冷单元→强制 verify→确认→删除→ledger)的端到端计时+内存基准(`--release`,`/proc/self/status` VmHWM 采样),AC5 ≤5min/≤4GB。含 D 性能修复后复测。此为一次性基准+记录,不进 CI 单测。
+9. **`tests/e2e_ac5_benchmark`（AC5 端到端复核）**：对真实 top-3 session 跑一次**完整流水线**(select→写冷单元→强制 verify→确认→删除→ledger)的端到端计时+压力基准(`--release`，VmHWM 仅记录；MemAvailable/cgroup/PSI 判级)，AC5 ≤5min 且不得进入 critical 压力。含 D 性能修复后复测。此为一次性基准+记录,不进 CI 单测。
 
 **依赖**：Phase 3、Phase 4（都需完成，串行收尾）。
 
@@ -459,7 +461,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 | 非功能需求 | 落点 |
 |---|---|
 | NFR1 无损（sha256+完整字节比对） | Phase 2 §5 TDD 步骤 1 |
-| NFR2 性能与内存有界 | Phase 2 §5「内存策略」+ Phase 2 出口的阈值敏感性粗测；AC5 的「单 session ≤5min、峰值≤4GB」需要在 Phase 2 收尾（压缩核已就绪）对 exp 最大档 session 跑一次真实计时+内存基准（用 `benches/` 或一个带 `--release` 的集成测试脚本，配合 `/usr/bin/time -v` 或 `/proc/self/status` 的 `VmHWM` 采样） |
+| NFR2 性能与内存有界 | Phase 2 §5「内存策略」+ Phase 2 出口的阈值敏感性粗测；AC5 的「单 session ≤5min、运行时不进入 critical 压力」需要对 exp 最大档 session 跑完整基准，组合 MemAvailable、cgroup v2、PSI，并保留 `/usr/bin/time -v`/VmHWM 作为观测 |
 | AC5 具体数值 | Phase 2 收尾先测「压缩核」孤立路径；**AC5 的最终验收在 Phase 5 的端到端基准**（select→写→双重 verify→删除→ledger 完整流水线，见 Phase 5 步骤 5），避免只信孤立路径数字漏掉集成开销回归。均为一次性基准+记录到 `docs/archiver/` 下，不进 CI 单测（跑分钟级、几百 MB～GB 级数据）。**已完成**：`tests/ac5_e2e_benchmark.rs` 实测发现并修复了 `run_archive` 提前物化 `Vec<Entry>` 的真实内存 bug（孤立路径基准测不出集成层 bug 的活例子），修复后 540.8s/359.2MB 达标。 |
 | NFR3 归档持久性+第四闸门（冷单元已落持久存储） | Phase 3 delete pipeline 的「确认」之后、「删源」之前插入一步显式检查（例如 fsync 后的文件存在性+可重新读出校验一次，作为「已落持久存储」的操作化定义——这是本计划对 spec「已落持久存储」的具体化解释，若与用户理解的「持久存储」不同（例如用户设想的是「已同步到异地备份」），需要在评审时确认；本计划默认解释为「本机文件系统 fsync 落盘且可重读校验」，**未包含**异地备份，因为 spec 未提及备份目标位置，这是一个待确认的小缺口，非阻塞，先按最小合理解释实现） |
 | AC6 完整性校验命令 + 格式版本兼容 | Phase 2 的 `object_index`/`sha256` 天然支持逐 object 校验；`format_version` 分派骨架已在 Phase 2 建好；Phase 5 的 CLI 收尾补一个 `archiver verify-integrity <cold-unit>` 子命令 + 一个「人为损坏一个 block 再跑校验」的测试。**未完成**：Phase 5 A-E 五块清单未包含这条 CLI 收尾（原 TDD 步骤 8 只列了 `status`/`resume`），底层机制已具备且 `verify_gate_test.rs` 已验证「篡改→校验失败」核心逻辑，但缺一个独立的 `verify-integrity` CLI 入口——已记录为已知缺口，非阻塞，供后续补齐。 |
@@ -480,3 +482,18 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 - **冷单元容器用自建二进制框架而非 SQLite**：不采纳，理由见 §5.1。
 - **object pool 用「全池整体一次性 zstd」或「逐对象 zstd」**：均不采纳，理由见 §5.1（分块折中）。
 - **duckdb-rs/arrow-rs 做 sse 列式**：不采纳，D2 不需要在线查询，自定义紧凑格式已足够，见 §1 依赖清单说明。
+
+## 12. merge-archive（增量合并冷单元归档,2026-07-16 新增）
+
+**动机**:同一 session 可能被多次归档(如从 history.db 首跑 + 从移走的 history-v2 再跑),产生多份冷单元。实测同一 session_id 的两份冷单元 **entry_id 完全不相交**(322 vs 1445,是同一 session 历史的不同片段)、**对象 hash 有大量共享**(9006 个)。因内容寻址,合并是**无损且省空间**的并集,不该用「分两目录」这种防覆盖 hack。
+
+**设计**:新子命令 `merge-archive --source <dir>... --dest <dir> [--jobs N]`,增量内容寻址合并:
+- 枚举所有 source 目录里的 session_id(每目录 `<session_id>.db` + `archiver-ledger.db`)。
+- 每个 session_id:跨 source 收集其全部冷单元 → `read_cold_unit_entries` 流式读 AssembledEntry → 转 Entry → 按 entry_id 并集去重(**复用 merge.rs 的 entry_id 去重 + 内容冲突报错语义 `ConflictingDuplicateEntry`**)→ `write_cold_unit` 写到 dest(内容寻址去重自动坍缩共享对象)。
+- 合并各 source 的 ledger 到 dest ledger。
+- 无损:合并后 entry 集合 = 各 source 并集;`verify-integrity` 通过。
+- 需新增 `AssembledEntry → Entry` 转换(字段近同:entry_id→id,AssembledStage→StagePayload)。
+- 内存有界(流式);`--jobs` 复用并行编排。
+- 幂等:重复合并同一 source 结果不变。
+
+**用途**:合并现有 `~/.local/share/copilot-api/{cold_units,cold_units_v2}` 为单一归档目录。
