@@ -340,6 +340,30 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 ## 8. Phase 5 — 集成收尾（多源 verify + 分裂枚举 + 跨层回收 + 性能 + Ledger）
 
+**状态：已完成**（2026-07-16）。5 块 A-E + 2 minor + clippy 全部落地，`cargo test`（102 个 lib 测试 + 全部 integration 测试非 `#[ignore]` 项）全绿，`cargo clippy --all-targets` 零 warning。实现见 `archiver/src/{verify,session_select,delete,merge,ledger,cli}.rs` + `archiver/tests/{multi_source_verify_test,split_session_enumerator_test,cross_tier_reclaim_test,run_archive_perf_test,idempotent_resume_test,ac5_e2e_benchmark}.rs`。
+
+**A 多源 verify**：`verify::verify_cold_unit_against_sources`（新增 `VerifySources { hot, tier1, tier2_seal_files }`）泛化了原单源 `verify_cold_unit_against_source`——期望集改为三层 `entries_v2`/`tier2_manifest`（经 `seal_reader::read_v2_entry_ids`）的并集，逐 entry 先探测其实际所在层（HOT `entries_v2` 命中 / TIER-1 `entries_v2` 命中 / 遍历 `tier2_seal_files` 找 `entryIds` 命中），再分派到对应读取器（`hot::read_entry`/`tier1::read_tier1_entry`/`seal_reader::read_sealed_entry`）。原单源函数保留为委托实现（hot-only 快捷方式），`delete::delete_session` 无需改动。`tests/multi_source_verify_test.rs` 直接证明修复前的单源调用在 merged 冷单元上必然失败，修复后多源调用通过；并覆盖"某层缺一条 entry"的失败路径。
+
+**B 分裂 session 枚举器**：新增 `session_select::enumerate_tier_only_split_sessions(hot_db_path, tier1_db_path)`，以 TIER-1 `archive.db` 为锚（而非 HOT），对 `entries_v2`/`tier1_locator`/`tier2_manifest` 三张表的 `session_id` 取并集，排除任何在 HOT `entries_v2` 里仍有残留行的 session。与 `select_cold_sessions` 的 `excluded_split_session_ids`（HOT 锚定）互补、不重叠，两者合并才是完整的 merge worklist。
+
+**C 跨层删除 + seal 文件回收**：新增 `delete::delete_merged_or_legacy_session`（`MergedDeleteSources { hot: Option, tier1: Option<(Connection, seal_dir)>, tier2_seal_files: Vec<PathBuf> }` → `MergedDeleteReport`）。复用四闸门（校验用 A 块的多源 verify），删除面覆盖：(a) HOT/TIER-1 各自的行级级联删除（新增 `delete_one_layer_in_transaction`/`run_delete_transaction_optional_tables`，对 `req_msg`/`msg_blob`/`response_sessions` 做存在性探测以兼容精简 TIER-1 库）+ TIER-1 侧额外的 `tier1_locator` 索引行清理；(b) TIER-2 `tier2_manifest` 索引行清理 + seal 独立文件的物理删除（顺序：先清索引再删文件，失败时宁留孤儿文件不留悬空索引）。支持 `hot: None`（B 块枚举出的 tier-only 分裂 session）。
+
+**D run_archive 性能修复**：`cli::run_archive` 改用 `db::hot::list_entry_ids_for_session`（`WHERE session_id = ?`，命中 `idx_entries_v2_session`）替代原先的全库 `list_entry_ids` + 逐条按 session 过滤，复杂度从 O(sessions × total_entries) 降为 O(sessions × 本 session entry 数)。
+
+**E Ledger 持久化 + 幂等 + 可观测**：新增 `ledger::LedgerStore`（独立 sqlite `archiver-ledger.db`，写穿设计：状态转移合法性校验 + 落盘在同一次调用内完成）。`cli::run_archive` 每个 selected session 先查 `LedgerStore::has_reached`（幂等判据：是否已完成到或超过本次运行的目标状态），已完成则跳过；否则走 `Archiving → ArchivedNotDeleted`（写冷单元+校验后）→（若 `confirm`）`Deleted`（删源后）。每个实际执行归档写入的 session 产出 `SessionObservability`（压缩比/去重率/唯一对象数/碰撞数/耗时/内存峰值增量）。新增 CLI 子命令 `ledger-status`（列出全部记录）、`resume`（推进中间态，直接复用 `run_archive` 的幂等判据）。
+
+**2 minor**：(1) `merge.rs` 的 TIER-2 分支 append 前断言 `entry.session_id == 目标 session_id`，不等则报 `MergeError::SealEntrySessionMismatch`（G5 自包含守卫，TIER-2 seal「一个文件一个 session」只是约定不是数据库约束）。(2) `session_select::attach_tier1`/`enumerate_tier_only_split_sessions` 的 ATTACH URI 对含 `?`/`#`/`%`/空格 的路径做百分号转义（`encode_path_for_sqlite_uri`），修复前这类路径会被误解析为 query/fragment 边界。
+
+**clippy 清零**：`cargo clippy --all-targets` 从约 32 条降到 0（useless_conversion/collapsible_if/doc_lazy_continuation/doc_overindented_list_items/should_implement_trait，其中 `UnitKind::from_str` 改名为 `parse_str` 避免与 `std::str::FromStr` 语义混淆）。
+
+**AC5 端到端基准（本 Phase 实测发现并修复一个真实 bug）**：`tests/ac5_e2e_benchmark.rs`（`#[ignore]`，`cargo test --release --test ac5_e2e_benchmark -- --ignored --nocapture` 手动跑）对真实 top-3 session（`1a1428a4`/`e6ffc6de`/`aca9db5c`，17.5GB 真实 `history.db` 只读抽取子集到 tempdir 私有拷贝，全程不碰真实文件，已用 `sqlite3` 核对抽取前后真实库字节数/行数一致）跑完整流水线（select→写→强制verify→确认删除→ledger）。**首次运行发现**：`cli::run_archive` 原实现先把整个 session 的 `Entry` collect 进 `Vec` 再传给 `write_cold_unit`（其签名本是 `IntoIterator` 流式消费接口，Phase 2 冻结），导致 1445-entry 高度重叠会话把 VmHWM 顶到 9.4GB（超出 AC5 4GB 上限约 2 倍）——孤立路径基准（`top3_sessions_benchmark.rs`）测的是 `write_cold_unit` 本身，测不出这个"调用方提前物化"的集成层 bug，印证了 §9 表格"只信孤立路径数字会漏掉集成开销回归"的预判。**修复**：改用惰性 `Iterator`（`ids.into_iter().map(read_entry)`）。**修复后实测**：总耗时 540.8s（3 session 合计，预算 3×5min=900s）；单 session 耗时 40.3s~67.3s（均远低于 5min）；VmHWM 增量 359.2MB（远低于 4GB，第二/三 session 复用同进程增量为 0）；压缩比 117.65×/185.41×/231.05×；碰撞数全部 0；三个 session 均正确到达 `Deleted` 状态。AC5 达标。
+
+**AC 达标情况汇总**（对照 spec §8）：AC1（语义等价，Phase 2）、AC2（压缩比≥20×，Phase 2）、AC3（dry-run/VACUUM，Phase 3）、AC4（四闸门+ledger可从中断点重入，Phase 3+5）、AC5（端到端≤5min/≤4GB，本 Phase 实测达标）、AC7（遗留吸收+跨层合并+吸收后回收，Phase 4+5）均已达标。**AC6（完整性校验命令）未在本 Phase 落地**：spec/§9 表格设想的 `archiver verify-integrity <cold-unit>` CLI 子命令未实现——kick-off 明确的 Phase 5 范围是 A-E 五块 + 2 minor + clippy，未把这条 CLI 收尾列入五块清单（原 TDD 步骤 8 只提到 `status`/`resume`），`object_index`/sha256 的底层校验能力已在 Phase 2 具备，`verify_gate_test.rs` 也已验证「篡改冷单元→校验失败」的核心机制，但缺一个独立可调用的 CLI 命令入口——记录为已知缺口，供后续补齐（非阻塞，因为底层机制已被验证，只差一层 CLI 包装）。
+
+---
+
+**以下为原始计划内容（保留供参照）**
+
 > **范围扩写（2026-07-16 合并态复核发现）**：Phase 3/4 并行分支合并后,merged-state review 用「假装 Phase 5 编排器走完整链路」的第一人称模拟,暴露出 3 个 major + 2 minor 级**集成缝**——它们不是合并缺陷,而是两个并行分支各自按「HOT 单源」假设写、而 Phase 4 产出「Merged 多层」单元所致的真实接合工作。**Phase 5 不是「只接 ledger」,而是 5 块工作**(A-E)。若按「只接 ledger」估算会严重不足,且 merged 冷单元会永远过不了删源闸门。
 
 **目标**：把 Phase 3(删源)与 Phase 4(吸收)在合并态真正闭合,再接 ledger 状态机、幂等、可观测。落地 FR5/FR7/NFR5/NFR6 + AC4/AC7 端到端。
@@ -401,9 +425,9 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 |---|---|
 | NFR1 无损（sha256+完整字节比对） | Phase 2 §5 TDD 步骤 1 |
 | NFR2 性能与内存有界 | Phase 2 §5「内存策略」+ Phase 2 出口的阈值敏感性粗测；AC5 的「单 session ≤5min、峰值≤4GB」需要在 Phase 2 收尾（压缩核已就绪）对 exp 最大档 session 跑一次真实计时+内存基准（用 `benches/` 或一个带 `--release` 的集成测试脚本，配合 `/usr/bin/time -v` 或 `/proc/self/status` 的 `VmHWM` 采样） |
-| AC5 具体数值 | Phase 2 收尾先测「压缩核」孤立路径；**AC5 的最终验收在 Phase 5 的端到端基准**（select→写→双重 verify→删除→ledger 完整流水线，见 Phase 5 步骤 5），避免只信孤立路径数字漏掉集成开销回归。均为一次性基准+记录到 `docs/archiver/` 下，不进 CI 单测（跑分钟级、几百 MB～GB 级数据） |
+| AC5 具体数值 | Phase 2 收尾先测「压缩核」孤立路径；**AC5 的最终验收在 Phase 5 的端到端基准**（select→写→双重 verify→删除→ledger 完整流水线，见 Phase 5 步骤 5），避免只信孤立路径数字漏掉集成开销回归。均为一次性基准+记录到 `docs/archiver/` 下，不进 CI 单测（跑分钟级、几百 MB～GB 级数据）。**已完成**：`tests/ac5_e2e_benchmark.rs` 实测发现并修复了 `run_archive` 提前物化 `Vec<Entry>` 的真实内存 bug（孤立路径基准测不出集成层 bug 的活例子），修复后 540.8s/359.2MB 达标。 |
 | NFR3 归档持久性+第四闸门（冷单元已落持久存储） | Phase 3 delete pipeline 的「确认」之后、「删源」之前插入一步显式检查（例如 fsync 后的文件存在性+可重新读出校验一次，作为「已落持久存储」的操作化定义——这是本计划对 spec「已落持久存储」的具体化解释，若与用户理解的「持久存储」不同（例如用户设想的是「已同步到异地备份」），需要在评审时确认；本计划默认解释为「本机文件系统 fsync 落盘且可重读校验」，**未包含**异地备份，因为 spec 未提及备份目标位置，这是一个待确认的小缺口，非阻塞，先按最小合理解释实现） |
-| AC6 完整性校验命令 + 格式版本兼容 | Phase 2 的 `object_index`/`sha256` 天然支持逐 object 校验；`format_version` 分派骨架已在 Phase 2 建好；Phase 5 的 CLI 收尾补一个 `archiver verify-integrity <cold-unit>` 子命令 + 一个「人为损坏一个 block 再跑校验」的测试 |
+| AC6 完整性校验命令 + 格式版本兼容 | Phase 2 的 `object_index`/`sha256` 天然支持逐 object 校验；`format_version` 分派骨架已在 Phase 2 建好；Phase 5 的 CLI 收尾补一个 `archiver verify-integrity <cold-unit>` 子命令 + 一个「人为损坏一个 block 再跑校验」的测试。**未完成**：Phase 5 A-E 五块清单未包含这条 CLI 收尾（原 TDD 步骤 8 只列了 `status`/`resume`），底层机制已具备且 `verify_gate_test.rs` 已验证「篡改→校验失败」核心逻辑，但缺一个独立的 `verify-integrity` CLI 入口——已记录为已知缺口，非阻塞，供后续补齐。 |
 | NFR7 并发安全 | Phase 0 的 `fs2` 建议锁 + Phase 3 的短事务分批 + FR6 的运行前置检查 |
 
 ## 10. 待确认的小缺口（非阻塞，供评审/用户确认）
