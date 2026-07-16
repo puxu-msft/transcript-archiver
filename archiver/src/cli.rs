@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::coldunit::writer::write_cold_unit;
 use crate::db::connection::{self, ConnectionError};
-use crate::db::hot::{HotReadError, list_entry_ids, read_entry};
+use crate::db::hot::{HotReadError, list_entry_ids_for_session, read_entry};
 use crate::delete::{self, DeleteError};
 use crate::ledger::SourceTier;
 use crate::model::Entry;
@@ -250,14 +250,18 @@ pub fn run_archive(
     let mut deleted_session_ids = Vec::new();
 
     for session_id in &selection.selected_session_ids {
+        // **D 性能修复（Phase 5）**：原实现对每个 selected session 都
+        // `list_entry_ids`(全库扫描)+ 对全库每 entry `read_entry` 再按
+        // session 过滤，复杂度 O(sessions × total_entries)，真实 16GB 库
+        // 上不可用。改用 Phase 4 已提供的按 session 直接查询
+        // `list_entry_ids_for_session`（`WHERE session_id = ?`，命中索引
+        // `idx_entries_v2_session`），复杂度降为 O(sessions × 本 session
+        // entry 数)。
         let entries: Vec<Entry> = {
-            let ids = list_entry_ids(&read_conn)?;
-            let mut collected = Vec::new();
+            let ids = list_entry_ids_for_session(&read_conn, session_id)?;
+            let mut collected = Vec::with_capacity(ids.len());
             for id in ids {
-                let entry = read_entry(&read_conn, &id)?;
-                if entry.session_id.as_deref() == Some(session_id.as_str()) {
-                    collected.push(entry);
-                }
+                collected.push(read_entry(&read_conn, &id)?);
             }
             collected
         };
