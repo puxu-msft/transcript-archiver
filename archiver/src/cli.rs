@@ -275,6 +275,26 @@ pub enum Command {
         #[arg(long)]
         cold_unit: PathBuf,
     },
+
+    /// **plan.md §12（2026-07-16 新增）**：增量内容寻址合并多个冷单元
+    /// 归档目录为一个。同一 session 可能被多次归档（如从 `history.db`
+    /// 首跑 + 从移走的 `history-v2` 再跑），产生多份冷单元；因内容寻址，
+    /// 合并是无损且省空间的并集。只读 source（可多次传入）+ 只写
+    /// dest；**不删除任何 source 文件**——合并后是否删除 source 由用户
+    /// 手动决定。
+    MergeArchive {
+        /// source 冷单元归档目录（可多次传入，`--source a --source b`）。
+        #[arg(long = "source", required = true)]
+        sources: Vec<PathBuf>,
+        /// dest 冷单元归档目录（合并结果写入这里；若已存在同名冷单元，
+        /// 幂等纳入合并，不报错、不覆盖丢失）。
+        #[arg(long)]
+        dest: PathBuf,
+        /// 跨 session 并行度，语义同 `Archive`/`ArchiveLegacy` 子命令的
+        /// `--jobs`（省略时默认 `min(CPU 核数, 4)`）。
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
 }
 
 /// `status` 子命令的统计结果。
@@ -348,6 +368,27 @@ pub fn run_verify_integrity(
     cold_unit_path: &std::path::Path,
 ) -> Result<IntegrityReport, IntegrityError> {
     crate::verify::verify_cold_unit_integrity(cold_unit_path)
+}
+
+/// `merge-archive` 子命令：薄封装，委托 [`crate::merge_archive::run_merge_archive`]
+///   + [`crate::merge_archive::merge_ledgers`]（冷单元合并完成后顺带合并
+///     source ledger 的审计信息，见该函数文档）。
+pub fn run_merge_archive(
+    sources: &[PathBuf],
+    dest: &std::path::Path,
+    jobs: usize,
+) -> Result<
+    (
+        crate::merge_archive::MergeArchiveRunReport,
+        Vec<SessionFailure>,
+        usize,
+    ),
+    crate::merge_archive::MergeArchiveError,
+> {
+    let (report, failures) = crate::merge_archive::run_merge_archive(sources, dest, jobs)?;
+    let dest_ledger_path = dest.join("archiver-ledger.db");
+    let merged_ledger_count = crate::merge_archive::merge_ledgers(sources, &dest_ledger_path)?;
+    Ok((report, failures, merged_ledger_count))
 }
 
 /// `dry-run`/`archive` 子命令相关的错误。

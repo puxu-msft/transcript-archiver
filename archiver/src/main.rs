@@ -2,7 +2,8 @@
 
 use archiver::cli::{
     Cli, Command, default_parallel_jobs, run_archive_legacy_parallel, run_archive_parallel,
-    run_dry_run, run_ledger_status, run_resume, run_status, run_verify_integrity,
+    run_dry_run, run_ledger_status, run_merge_archive, run_resume, run_status,
+    run_verify_integrity,
 };
 use clap::Parser;
 
@@ -197,6 +198,46 @@ fn main() -> anyhow::Result<()> {
                 report.manifest_block_count,
                 report.sse_block_count,
             );
+        }
+        Command::MergeArchive {
+            sources,
+            dest,
+            jobs,
+        } => {
+            let jobs = jobs.unwrap_or_else(default_parallel_jobs);
+            println!(
+                "merge-archive: 合并 {} 个 source 目录到 dest={}，最大并行度 --jobs={jobs}",
+                sources.len(),
+                dest.display(),
+            );
+            let (report, failures, merged_ledger_count) =
+                run_merge_archive(&sources, &dest, jobs)?;
+            println!(
+                "merge-archive: 已合并 {} 个 session（{} 个因幂等重入被跳过，{} 个失败），ledger 合并 {} 条记录",
+                report.processed_session_ids.len(),
+                report.skipped_already_merged_session_ids.len(),
+                failures.len(),
+                merged_ledger_count,
+            );
+            for session_report in &report.session_reports {
+                println!(
+                    "  session={} entries={} 跨源重复={} 压缩比={} 碰撞数={}",
+                    session_report.session_id,
+                    session_report.entry_count,
+                    session_report.cross_source_duplicate_count,
+                    session_report
+                        .compression_ratio
+                        .map(|c| format!("{c:.2}x"))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                    session_report.collisions,
+                );
+            }
+            if !failures.is_empty() {
+                println!("失败的 session（未中止整批，已跳过，可重跑恢复）:");
+                for failure in &failures {
+                    println!("  {failure}");
+                }
+            }
         }
     }
 
