@@ -132,6 +132,52 @@ fn attach_tier1(conn: &Connection, tier1_path: &Path) -> Result<(), SessionSelec
     Ok(())
 }
 
+/// **Phase 5 B 块（分裂 session 枚举器，major 修复）**：枚举「只存在于
+/// TIER-1/TIER-2、HOT 完全没有残留」的分裂 session（现网 3 个真实 t2
+/// seal 正是此类：HOT 侧已被 TS 级联删除）。
+///
+/// **为什么需要这个独立枚举器**：[`select_cold_sessions`] 的查询锚定在
+/// HOT 的 `entries_v2`（`FROM entries_v2 e`），`excluded_split_session_ids`
+/// 只能覆盖「HOT 侧仍有该 session 的行、但 TIER-1/TIER-2 也有残留」这一种
+/// 分裂情形——它无法发现「HOT 侧一行都没有、只存在于 TIER-1/TIER-2」的
+/// session，因为这类 session 压根不会出现在 HOT 查询的结果集里，既不在
+/// `selected_session_ids` 也不在 `excluded_split_session_ids`，对 Phase 4
+/// 的合并管线完全不可见——merge worklist 因此漏掉了这类 session。
+///
+/// **锚点**：以 TIER-1 `archive.db` 为锚（而非 HOT），扫描
+/// `entries_v2`/`tier1_locator`/`tier2_manifest` 三张表的 `session_id`
+/// 并集，排除任何在 HOT `entries_v2` 里仍有该 session_id 行的
+/// session——那些交给 [`select_cold_sessions`]/`excluded_split_session_ids`
+/// 处理，避免同一个 session 被两个枚举器重复纳入 merge worklist。
+///
+/// **不做冷却谓词过滤**：这类 session 的数据已经完全离开 HOT（被
+/// TS 分层迁移/密封），谈不上「是否冷却」——它们本来就已经是冷数据，
+/// 直接交给 Phase 4 合并管线即可，不需要额外的时间窗口判定。
+pub fn enumerate_tier_only_split_sessions(
+    hot_db_path: &Path,
+    tier1_db_path: &Path,
+) -> Result<Vec<String>, SessionSelectError> {
+    let conn = connection::open_readonly(tier1_db_path)?;
+    let uri = format!("file:{}?mode=ro", hot_db_path.display());
+    conn.execute("ATTACH DATABASE ?1 AS hot", [uri])?;
+
+    let sql = "
+        SELECT DISTINCT session_id FROM (
+            SELECT session_id FROM entries_v2
+            UNION SELECT session_id FROM tier1_locator
+            UNION SELECT session_id FROM tier2_manifest
+        ) t
+        WHERE session_id IS NOT NULL AND session_id != ''
+          AND NOT EXISTS (SELECT 1 FROM hot.entries_v2 h WHERE h.session_id = t.session_id)
+        ORDER BY session_id ASC";
+
+    let mut stmt = conn.prepare(sql)?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
 /// 冷却谓词 + session-atomic + （若已 ATTACH tier1）跨层排除，一次查询
 /// 完成。
 fn query_cooled_sessions(
