@@ -34,9 +34,9 @@ use clap::{Parser, Subcommand};
 use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 
-use crate::coldunit::writer::write_cold_unit;
+use crate::coldunit::writer::{write_cold_unit, write_cold_unit_with_source_bytes};
 use crate::db::connection::{self, ConnectionError};
-use crate::db::hot::{HotReadError, list_entry_ids_for_session, read_entry};
+use crate::db::hot::{HotEntryReader, HotReadError, list_entry_ids_for_session};
 use crate::db::seal_reader::{self, SealReadError};
 use crate::db::tier1::Tier1ReadError;
 use crate::delete::{self, DeleteError, MergedDeleteSources};
@@ -73,7 +73,11 @@ pub struct SessionObservability {
     pub dedup_rate: Option<f64>,
     pub unique_object_count: usize,
     pub collisions: u64,
+    /// 源读取、去重、写冷单元和冷单元 fsync 的耗时；prepare-only
+    /// (`confirm=false`) 时还包含写后强校验，不含任何删除事务。
     pub elapsed_ms: u128,
+    /// 删除四闸门耗时，包含删除紧前的完整源对比校验和单 session 删除事务。
+    pub delete_elapsed_ms: Option<u128>,
     pub vm_hwm_delta_kb: Option<u64>,
 }
 
@@ -81,7 +85,7 @@ impl std::fmt::Display for SessionObservability {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "session={} 压缩比={} 去重率={} 唯一对象数={} 碰撞数={} 耗时={}ms 内存峰值增量={}",
+            "session={} 压缩比={} 去重率={} 唯一对象数={} 碰撞数={} 写入耗时={}ms 删除校验耗时={} 内存峰值增量={}",
             self.session_id,
             self.compression_ratio
                 .map(|r| format!("{r:.2}x"))
@@ -92,6 +96,9 @@ impl std::fmt::Display for SessionObservability {
             self.unique_object_count,
             self.collisions,
             self.elapsed_ms,
+            self.delete_elapsed_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "n/a".to_string()),
             self.vm_hwm_delta_kb
                 .map(|kb| format!("{}KB", kb))
                 .unwrap_or_else(|| "n/a".to_string()),
@@ -182,8 +189,8 @@ pub enum Command {
     /// **AC7/FR7 遗留三层吸收编排命令**：枚举跨 HOT/TIER-1/TIER-2 分裂
     /// 或"仅存于 TIER"的 session，合并为完整 session，写冷单元（多源
     /// verify 通过后）→（若 `--confirm`）跨层回收源数据（含删除 TIER-2
-    /// seal 独立文件）。默认 dry-run（不写不删，只报告将处理的
-    /// session），显式 `--confirm` 才会真正写冷单元+删源。
+    /// seal 独立文件）。默认写冷单元并做强制多源校验但不删除源数据；
+    /// 显式 `--confirm` 才会跨层删除/回收。
     ArchiveLegacy {
         /// HOT `history.db` 路径（若某 session 在 HOT 侧完全无残留，
         /// 仍应传入本参数——用于判定"HOT 侧确实没有残留"，而非直接假设）。
@@ -282,7 +289,9 @@ fn query_status(conn: &Connection) -> Result<StatusReport, StatusError> {
 
 /// `verify-integrity` 子命令：只包装 [`crate::verify::verify_cold_unit_integrity`]，
 /// 不需要任何源连接（AC6）。
-pub fn run_verify_integrity(cold_unit_path: &std::path::Path) -> Result<IntegrityReport, IntegrityError> {
+pub fn run_verify_integrity(
+    cold_unit_path: &std::path::Path,
+) -> Result<IntegrityReport, IntegrityError> {
     crate::verify::verify_cold_unit_integrity(cold_unit_path)
 }
 
@@ -321,6 +330,16 @@ pub enum PipelineError {
         #[source]
         source: Box<DeleteError>,
     },
+
+    #[error("强制校验失败（session_id={session_id}）: {source}")]
+    Verify {
+        session_id: String,
+        #[source]
+        source: Box<VerifyError>,
+    },
+
+    #[error("批次删除维护失败: {0}")]
+    DeleteBatchMaintenance(#[from] DeleteError),
 
     #[error("创建冷单元输出目录失败: {0}")]
     Io(#[from] std::io::Error),
@@ -376,6 +395,8 @@ pub struct ArchiveRunReport {
     pub excluded_split_session_ids: Vec<String>,
     /// 每个实际执行了归档写入的 session 的可观测报告（NFR5）。
     pub observability: Vec<SessionObservability>,
+    /// 批次末统一 `msg_blob` GC 和 checkpoint 的耗时。
+    pub batch_maintenance_elapsed_ms: Option<u128>,
 }
 
 /// 执行 `archive` 子命令：选出候选 session，逐个写冷单元；若 `confirm`
@@ -412,6 +433,8 @@ pub fn run_archive(
         session_select::select_cold_sessions(hot_db, tier1_db, &SessionSelectConfig { cutoff_ms })?;
 
     let read_conn = connection::open_readonly(hot_db)?;
+    let entry_reader = HotEntryReader::new(&read_conn)?;
+    let mut write_conn = None;
     let mut archived_session_ids = Vec::new();
     let mut deleted_session_ids = Vec::new();
     let mut skipped_already_done_session_ids = Vec::new();
@@ -479,16 +502,36 @@ pub fn run_archive(
             // entry"常驻内存，不再让调用方这一层重新引入 O(N) 物化。
             let ids = list_entry_ids_for_session(&read_conn, session_id)?;
             let entry_count = ids.len();
+            let compressed_source_bytes: i64 = read_conn.query_row(
+                "SELECT COALESCE(SUM(LENGTH(e.blob_gz)), 0) + COALESCE((SELECT SUM(LENGTH(s.blob_gz)) FROM entry_stages s WHERE s.entry_id IN (SELECT id FROM entries_v2 WHERE session_id = ?1)), 0) FROM entries_v2 e WHERE e.session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )?;
             let entries_iter = ids.into_iter().map(|id| {
-                read_entry(&read_conn, &id)
+                entry_reader
+                    .read_entry(&id)
                     .unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
             });
 
-            let handle = write_cold_unit(&cold_path, session_id, entries_iter, SourceTier::Hot)
-                .map_err(|source| PipelineError::Write {
-                    session_id: session_id.clone(),
-                    source,
-                })?;
+            let handle = write_cold_unit_with_source_bytes(
+                &cold_path,
+                session_id,
+                entries_iter,
+                SourceTier::Hot,
+                compressed_source_bytes.max(0) as u64,
+            )
+            .map_err(|source| PipelineError::Write {
+                session_id: session_id.clone(),
+                source,
+            })?;
+
+            if !confirm {
+                crate::verify::verify_cold_unit_against_source(&cold_path, &read_conn, session_id)
+                    .map_err(|source| PipelineError::Verify {
+                        session_id: session_id.clone(),
+                        source: Box::new(source),
+                    })?;
+            }
 
             let elapsed = start.elapsed();
             let after_hwm = read_vm_hwm_kb();
@@ -506,7 +549,7 @@ pub fn run_archive(
                 r.cold_unit_path = cold_path.display().to_string();
                 r.cold_unit_bytes = handle.stats.cold_unit_bytes;
                 r.source_bytes = handle.stats.source_bytes;
-                r.verify_passed = Some(true);
+                r.verify_passed = (!confirm).then_some(true);
                 r.collisions = handle.stats.collisions;
                 r.archived_at_ms = Some(now_unix_ms());
             })?;
@@ -518,6 +561,7 @@ pub fn run_archive(
                 unique_object_count: handle.stats.unique_object_count,
                 collisions: handle.stats.collisions,
                 elapsed_ms: elapsed.as_millis(),
+                delete_elapsed_ms: None,
                 vm_hwm_delta_kb,
             });
         }
@@ -525,21 +569,43 @@ pub fn run_archive(
         archived_session_ids.push(session_id.clone());
 
         if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
-            // 删除四闸门要求一个**可写**连接；只读连接（`read_conn`）
-            // 无法执行删除事务，需单独打开一个可写连接。
-            let write_conn = connection::open_readwrite_busy(hot_db)?;
-            delete::delete_session(&write_conn, &cold_path, session_id, true).map_err(
-                |source| PipelineError::Delete {
-                    session_id: session_id.clone(),
-                    source: Box::new(source),
-                },
-            )?;
+            // 每个 session 仍保留独立事务和完整四闸门；全表 msg_blob GC 与
+            // checkpoint 延迟到批次末统一执行，避免随 session 数重复扫描。
+            if write_conn.is_none() {
+                write_conn = Some(connection::open_readwrite_busy(hot_db)?);
+            }
+            let delete_start = Instant::now();
+            delete::delete_session_deferred_maintenance(
+                write_conn.as_ref().expect("confirm=true 必须创建写连接"),
+                &cold_path,
+                session_id,
+                true,
+            )
+            .map_err(|source| PipelineError::Delete {
+                session_id: session_id.clone(),
+                source: Box::new(source),
+            })?;
             ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+                r.verify_passed = Some(true);
                 r.deleted_at_ms = Some(now_unix_ms());
             })?;
+            if let Some(observation) = observability
+                .iter_mut()
+                .find(|observation| observation.session_id == *session_id)
+            {
+                observation.delete_elapsed_ms = Some(delete_start.elapsed().as_millis());
+            }
             deleted_session_ids.push(session_id.clone());
         }
     }
+
+    let batch_maintenance_elapsed_ms = if let Some(write_conn) = &write_conn {
+        let maintenance_start = Instant::now();
+        delete::finalize_delete_batch(write_conn)?;
+        Some(maintenance_start.elapsed().as_millis())
+    } else {
+        None
+    };
 
     Ok(ArchiveRunReport {
         archived_session_ids,
@@ -547,6 +613,7 @@ pub fn run_archive(
         skipped_already_done_session_ids,
         excluded_split_session_ids: selection.excluded_split_session_ids,
         observability,
+        batch_maintenance_elapsed_ms,
     })
 }
 
@@ -691,9 +758,8 @@ fn resolve_tier2_seal_files(
         .optional()?
         .is_some();
     if has_manifest {
-        let mut stmt = tier1_conn.prepare(
-            "SELECT DISTINCT seal_file FROM tier2_manifest WHERE session_id = ?1",
-        )?;
+        let mut stmt = tier1_conn
+            .prepare("SELECT DISTINCT seal_file FROM tier2_manifest WHERE session_id = ?1")?;
         let names: Vec<String> = stmt
             .query_map([session_id], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -942,31 +1008,31 @@ pub fn run_archive_legacy(
             compression_ratio = handle.stats.compression_ratio();
             collisions = handle.stats.collisions;
 
-            // A 块：多源 verify（强制，不可跳过——与 `delete::delete_
-            // merged_or_legacy_session` 内部再跑一遍是刻意的双重保险，
-            // 镜像 `delete_session` 对 hot-only session 的"绝不信任
-            // 之前跑过"纪律）。
-            let verify_sources = crate::verify::VerifySources {
-                hot: hot_source,
-                tier1: tier1_source,
-                tier2_seal_files: confirmed_seal_files.clone(),
-            };
-            let verify_report = crate::verify::verify_cold_unit_against_sources(
-                &cold_path,
-                &verify_sources,
-                session_id,
-            )
-            .map_err(|source| LegacyArchiveError::Verify {
-                session_id: session_id.clone(),
-                source: Box::new(source),
-            })?;
-            let _ = verify_report;
+            // prepare-only 必须在写后完成多源强校验；confirm 模式则由
+            // `delete_merged_or_legacy_session` 在真正删除紧前校验，避免
+            // 同一实现连续重建整个冷单元两次。
+            if !confirm {
+                let verify_sources = crate::verify::VerifySources {
+                    hot: hot_source,
+                    tier1: tier1_source,
+                    tier2_seal_files: confirmed_seal_files.clone(),
+                };
+                crate::verify::verify_cold_unit_against_sources(
+                    &cold_path,
+                    &verify_sources,
+                    session_id,
+                )
+                .map_err(|source| LegacyArchiveError::Verify {
+                    session_id: session_id.clone(),
+                    source: Box::new(source),
+                })?;
+            }
 
             ledger.transition_to(session_id, LedgerState::ArchivedNotDeleted, |r| {
                 r.cold_unit_path = cold_path.display().to_string();
                 r.cold_unit_bytes = handle.stats.cold_unit_bytes;
                 r.source_bytes = handle.stats.source_bytes;
-                r.verify_passed = Some(true);
+                r.verify_passed = (!confirm).then_some(true);
                 r.collisions = handle.stats.collisions;
                 r.archived_at_ms = Some(now_unix_ms());
             })?;
@@ -983,11 +1049,12 @@ pub fn run_archive_legacy(
             } else {
                 None
             };
-            let tier1_write_conn = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
-                Some(connection::open_readwrite_busy(tier1_db)?)
-            } else {
-                None
-            };
+            let tier1_write_conn =
+                if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
+                    Some(connection::open_readwrite_busy(tier1_db)?)
+                } else {
+                    None
+                };
 
             let delete_sources = MergedDeleteSources {
                 hot: hot_write_conn.as_ref(),
@@ -1000,6 +1067,7 @@ pub fn run_archive_legacy(
                     source: Box::new(source),
                 })?;
             ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+                r.verify_passed = Some(true);
                 r.deleted_at_ms = Some(now_unix_ms());
             })?;
             deleted = true;

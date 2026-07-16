@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::coldunit::reader::{AssembledEntry, ReadError, read_cold_unit_entries};
-use crate::db::hot::{self, HotReadError};
+use crate::db::hot::{HotEntryReader, HotReadError};
 use crate::db::seal_reader::{self, SealReadError};
 use crate::db::tier1::{self, Tier1ReadError};
 use crate::model::Entry;
@@ -159,12 +159,74 @@ pub fn assembled_to_canonical_value(entry: &AssembledEntry) -> Value {
     })
 }
 
+/// 直接比较源 entry 与冷单元重建 entry 的全部语义字段。
+///
+/// 与把两侧重新组装成大型 `serde_json::Value` 再比较相比，这里只分配
+/// stage/aux 的引用向量用于消除数据库返回顺序差异，不克隆 payload。
+/// object key、array、数值和 Unicode 的比较语义仍由 `Value::eq` 保证。
+pub fn entries_canonical_eq(source: &Entry, assembled: &AssembledEntry) -> bool {
+    if source.id != assembled.entry_id
+        || source.session_id != assembled.session_id
+        || source.scalars != assembled.scalars
+        || source.head_payload != assembled.head_payload
+        || source.stages.len() != assembled.stages.len()
+        || source.aux.len() != assembled.aux.len()
+    {
+        return false;
+    }
+
+    let mut source_stages: Vec<_> = source.stages.iter().collect();
+    source_stages.sort_by(|a, b| {
+        (a.stage.as_str(), a.attempt_index).cmp(&(b.stage.as_str(), b.attempt_index))
+    });
+    let mut assembled_stages: Vec<_> = assembled.stages.iter().collect();
+    assembled_stages.sort_by(|a, b| {
+        (a.stage.as_str(), a.attempt_index).cmp(&(b.stage.as_str(), b.attempt_index))
+    });
+    if !source_stages
+        .iter()
+        .zip(&assembled_stages)
+        .all(|(source, assembled)| {
+            source.stage == assembled.stage
+                && source.attempt_index == assembled.attempt_index
+                && source.payload == assembled.payload
+        })
+    {
+        return false;
+    }
+
+    let mut source_aux: Vec<_> = source.aux.iter().collect();
+    source_aux.sort_by(|a, b| {
+        (a.source.as_str(), a.text.as_str()).cmp(&(b.source.as_str(), b.text.as_str()))
+    });
+    let mut assembled_aux: Vec<_> = assembled.aux.iter().collect();
+    assembled_aux.sort_by(|a, b| {
+        (a.source.as_str(), a.text.as_str()).cmp(&(b.source.as_str(), b.text.as_str()))
+    });
+    source_aux
+        .iter()
+        .zip(&assembled_aux)
+        .all(|(source, assembled)| *source == *assembled)
+}
+
+fn describe_entry_mismatch(source: &Entry, assembled: &AssembledEntry) -> String {
+    let source_value = entry_to_canonical_value(source);
+    let assembled_value = assembled_to_canonical_value(assembled);
+    describe_mismatch(&source_value, &assembled_value)
+}
+
 /// 强制校验闸门相关的错误。任何一个变体都代表「校验未通过，绝不能删源」
 /// ——[`crate::delete`] 收到 `Err` 必须直接中止该 session 的删除流程。
 #[derive(Debug, Error)]
 pub enum VerifyError {
     #[error("打开/读取源库失败: {0}")]
     SourceConnection(#[from] rusqlite::Error),
+
+    #[error("初始化 HOT entry reader 失败: {0}")]
+    HotReaderInit(HotReadError),
+
+    #[error("冷单元流式读取 worker 异常退出")]
+    ColdReaderWorkerPanicked,
 
     #[error("读取冷单元失败（entry_id={entry_id:?}）: {source}")]
     ColdUnitRead {
@@ -295,35 +357,10 @@ pub fn verify_cold_unit_against_sources(
 ) -> Result<VerifyReport, VerifyError> {
     let expected_ids = collect_expected_ids(sources, session_id)?;
     let expected_count = expected_ids.len();
+    let readers = VerifyReaders::new(sources)?;
 
-    let reader =
-        read_cold_unit_entries(cold_unit_path).map_err(|source| VerifyError::ColdUnitRead {
-            entry_id: None,
-            source,
-        })?;
-
-    let mut checked_entry_count = 0usize;
-    for assembled_result in reader {
-        let assembled: AssembledEntry =
-            assembled_result.map_err(|source| VerifyError::ColdUnitRead {
-                entry_id: None,
-                source,
-            })?;
-
-        let source_entry = read_entry_from_any_source(sources, &assembled.entry_id, session_id)?;
-
-        let source_value = entry_to_canonical_value(&source_entry);
-        let assembled_value = assembled_to_canonical_value(&assembled);
-
-        if !canonical_eq(&source_value, &assembled_value) {
-            return Err(VerifyError::Mismatch {
-                entry_id: assembled.entry_id.clone(),
-                detail: describe_mismatch(&source_value, &assembled_value),
-            });
-        }
-
-        checked_entry_count += 1;
-    }
+    let checked_entry_count =
+        verify_entries_streamed(cold_unit_path, sources, &readers, session_id, None)?;
 
     if checked_entry_count != expected_count {
         return Err(VerifyError::EntryCountMismatch {
@@ -377,42 +414,15 @@ pub fn verify_cold_unit_against_sources_allow_partial(
     let expected_set: std::collections::HashSet<&str> =
         expected_ids.iter().map(|s| s.as_str()).collect();
     let expected_count = expected_ids.len();
+    let readers = VerifyReaders::new(sources)?;
 
-    let reader =
-        read_cold_unit_entries(cold_unit_path).map_err(|source| VerifyError::ColdUnitRead {
-            entry_id: None,
-            source,
-        })?;
-
-    let mut checked_entry_count = 0usize;
-    for assembled_result in reader {
-        let assembled: AssembledEntry =
-            assembled_result.map_err(|source| VerifyError::ColdUnitRead {
-                entry_id: None,
-                source,
-            })?;
-
-        // 宽松版本的关键区别：不在 `expected_set`（即当前提供的 sources
-        // 都追溯不到）的 entry 直接跳过，信任它属于已经在之前一次调用
-        // 里验证+删除过的层。
-        if !expected_set.contains(assembled.entry_id.as_str()) {
-            continue;
-        }
-
-        let source_entry = read_entry_from_any_source(sources, &assembled.entry_id, session_id)?;
-
-        let source_value = entry_to_canonical_value(&source_entry);
-        let assembled_value = assembled_to_canonical_value(&assembled);
-
-        if !canonical_eq(&source_value, &assembled_value) {
-            return Err(VerifyError::Mismatch {
-                entry_id: assembled.entry_id.clone(),
-                detail: describe_mismatch(&source_value, &assembled_value),
-            });
-        }
-
-        checked_entry_count += 1;
-    }
+    let checked_entry_count = verify_entries_streamed(
+        cold_unit_path,
+        sources,
+        &readers,
+        session_id,
+        Some(&expected_set),
+    )?;
 
     if checked_entry_count != expected_count {
         return Err(VerifyError::EntryCountMismatch {
@@ -494,8 +504,83 @@ fn collect_expected_ids(
 /// [`VerifyError::EntryNotFoundInAnySource`]（never-swallow-errors：明确
 /// 报「哪个 entry、找遍了哪些来源都没有」，而不是静默跳过或误判为
 /// 「通过"）。
+struct VerifyReaders<'a> {
+    hot: Option<HotEntryReader<'a>>,
+}
+
+fn verify_entries_streamed(
+    cold_unit_path: &Path,
+    sources: &VerifySources,
+    readers: &VerifyReaders<'_>,
+    session_id: &str,
+    expected_set: Option<&std::collections::HashSet<&str>>,
+) -> Result<usize, VerifyError> {
+    let reader =
+        read_cold_unit_entries(cold_unit_path).map_err(|source| VerifyError::ColdUnitRead {
+            entry_id: None,
+            source,
+        })?;
+
+    // 容量 1：冷重建与源读取/比较并行，但最多额外保留一个完整 entry，
+    // 继续满足 NFR2 的有界内存要求。
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            for entry in reader {
+                if sender.send(entry).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let result = (|| {
+            let mut checked_entry_count = 0usize;
+            for assembled_result in receiver {
+                let assembled: AssembledEntry =
+                    assembled_result.map_err(|source| VerifyError::ColdUnitRead {
+                        entry_id: None,
+                        source,
+                    })?;
+
+                if expected_set.is_some_and(|set| !set.contains(assembled.entry_id.as_str())) {
+                    continue;
+                }
+
+                let source_entry =
+                    read_entry_from_any_source(sources, readers, &assembled.entry_id, session_id)?;
+                if !entries_canonical_eq(&source_entry, &assembled) {
+                    return Err(VerifyError::Mismatch {
+                        entry_id: assembled.entry_id.clone(),
+                        detail: describe_entry_mismatch(&source_entry, &assembled),
+                    });
+                }
+                checked_entry_count += 1;
+            }
+            Ok(checked_entry_count)
+        })();
+
+        if worker.join().is_err() {
+            return Err(VerifyError::ColdReaderWorkerPanicked);
+        }
+        result
+    })
+}
+
+impl<'a> VerifyReaders<'a> {
+    fn new(sources: &VerifySources<'a>) -> Result<Self, VerifyError> {
+        Ok(Self {
+            hot: sources
+                .hot
+                .map(HotEntryReader::new)
+                .transpose()
+                .map_err(VerifyError::HotReaderInit)?,
+        })
+    }
+}
+
 fn read_entry_from_any_source(
     sources: &VerifySources,
+    readers: &VerifyReaders<'_>,
     entry_id: &str,
     session_id: &str,
 ) -> Result<Entry, VerifyError> {
@@ -509,12 +594,15 @@ fn read_entry_from_any_source(
             .optional()?
             .is_some();
         if exists {
-            return hot::read_entry(hot_conn, entry_id).map_err(|source| {
-                VerifyError::SourceEntryRead {
+            return readers
+                .hot
+                .as_ref()
+                .expect("存在 HOT source 时必须存在对应 reader")
+                .read_entry(entry_id)
+                .map_err(|source| VerifyError::SourceEntryRead {
                     entry_id: entry_id.to_string(),
                     source,
-                }
-            });
+                });
         }
     }
 
@@ -658,14 +746,19 @@ pub struct IntegrityReport {
 /// 把整个冷单元的全部 block 都物化到内存（与 `coldunit::reader` 的
 /// `BoundedBlockCache` 同一设计取向，虽然这里是一次性顺序扫描不需要
 /// 缓存，但仍然保持"任意时刻只有一个 block 在内存里"的原则）。
-pub fn verify_cold_unit_integrity(cold_unit_path: &Path) -> Result<IntegrityReport, IntegrityError> {
-    let conn = Connection::open_with_flags(cold_unit_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+pub fn verify_cold_unit_integrity(
+    cold_unit_path: &Path,
+) -> Result<IntegrityReport, IntegrityError> {
+    let conn =
+        Connection::open_with_flags(cold_unit_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
     let format_version = crate::coldunit::format::read_format_version(&conn)?;
 
     // 1. object_block + object_index：逐条校验 sha256。
     let object_index_rows: Vec<(i64, Vec<u8>, i64, i64, i64)> = {
-        let mut stmt = conn.prepare("SELECT obj_id, hash, block_id, offset, length FROM object_index ORDER BY block_id")?;
+        let mut stmt = conn.prepare(
+            "SELECT obj_id, hash, block_id, offset, length FROM object_index ORDER BY block_id",
+        )?;
         stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -689,10 +782,12 @@ pub fn verify_cold_unit_integrity(cold_unit_path: &Path) -> Result<IntegrityRepo
                 [block_id],
                 |row| row.get(0),
             )?;
-            current_block_bytes = crate::coldunit::codec::decompress_block(&compressed)
-                .map_err(|source| IntegrityError::ObjectBlockDecompress {
-                    block_id: *block_id,
-                    source,
+            current_block_bytes =
+                crate::coldunit::codec::decompress_block(&compressed).map_err(|source| {
+                    IntegrityError::ObjectBlockDecompress {
+                        block_id: *block_id,
+                        source,
+                    }
                 })?;
             current_block_id = Some(*block_id);
         }
@@ -757,9 +852,10 @@ pub fn verify_cold_unit_integrity(cold_unit_path: &Path) -> Result<IntegrityRepo
         })?;
     }
 
-    let object_block_count: usize = conn.query_row("SELECT COUNT(*) FROM object_block", [], |row| {
-        row.get::<_, i64>(0)
-    })? as usize;
+    let object_block_count: usize =
+        conn.query_row("SELECT COUNT(*) FROM object_block", [], |row| {
+            row.get::<_, i64>(0)
+        })? as usize;
 
     Ok(IntegrityReport {
         format_version,
@@ -773,6 +869,71 @@ pub fn verify_cold_unit_integrity(cold_unit_path: &Path) -> Result<IntegrityRepo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coldunit::reader::AssembledStage;
+    use crate::model::{AuxFacet, StagePayload};
+
+    fn matching_entries() -> (Entry, AssembledEntry) {
+        let mut scalars = serde_json::Map::new();
+        scalars.insert("status".to_string(), json!("success"));
+
+        let source = Entry {
+            id: "e1".to_string(),
+            session_id: Some("s1".to_string()),
+            scalars: scalars.clone(),
+            head_payload: json!({"meta": true}),
+            stages: vec![
+                StagePayload {
+                    stage: "z_stage".to_string(),
+                    attempt_index: 1,
+                    payload: json!({"messages": [{"role": "user", "content": "hi"}]}),
+                },
+                StagePayload {
+                    stage: "a_stage".to_string(),
+                    attempt_index: -1,
+                    payload: json!([1, 2, 3]),
+                },
+            ],
+            aux: vec![
+                AuxFacet {
+                    source: "z".to_string(),
+                    text: "last".to_string(),
+                },
+                AuxFacet {
+                    source: "a".to_string(),
+                    text: "first".to_string(),
+                },
+            ],
+        };
+        let assembled = AssembledEntry {
+            entry_id: "e1".to_string(),
+            session_id: Some("s1".to_string()),
+            scalars,
+            head_payload: json!({"meta": true}),
+            stages: vec![
+                AssembledStage {
+                    stage: "a_stage".to_string(),
+                    attempt_index: -1,
+                    payload: json!([1, 2, 3]),
+                },
+                AssembledStage {
+                    stage: "z_stage".to_string(),
+                    attempt_index: 1,
+                    payload: json!({"messages": [{"content": "hi", "role": "user"}]}),
+                },
+            ],
+            aux: vec![
+                AuxFacet {
+                    source: "a".to_string(),
+                    text: "first".to_string(),
+                },
+                AuxFacet {
+                    source: "z".to_string(),
+                    text: "last".to_string(),
+                },
+            ],
+        };
+        (source, assembled)
+    }
 
     #[test]
     fn canonical_eq_true_for_key_reordered_objects() {
@@ -807,5 +968,51 @@ mod tests {
             !canonical_eq(&nfc, &nfd),
             "不做 Unicode 归一化：NFC 与 NFD 形式应保持各自原样、不互相坍缩"
         );
+    }
+
+    #[test]
+    fn entries_canonical_eq_compares_all_fields_without_requiring_stage_or_aux_order() {
+        let (source, assembled) = matching_entries();
+        assert!(entries_canonical_eq(&source, &assembled));
+    }
+
+    #[test]
+    fn entries_canonical_eq_rejects_nested_payload_difference() {
+        let (source, mut assembled) = matching_entries();
+        assembled.stages[1].payload["messages"][0]["content"] = json!("changed");
+        assert!(!entries_canonical_eq(&source, &assembled));
+    }
+
+    #[test]
+    fn entries_canonical_eq_preserves_array_order_semantics() {
+        let (source, mut assembled) = matching_entries();
+        assembled.stages[0].payload = json!([3, 2, 1]);
+        assert!(!entries_canonical_eq(&source, &assembled));
+    }
+
+    #[test]
+    fn entries_canonical_eq_handles_duplicate_aux_source_in_different_order() {
+        let (mut source, mut assembled) = matching_entries();
+        source.aux = vec![
+            AuxFacet {
+                source: "same".to_string(),
+                text: "b".to_string(),
+            },
+            AuxFacet {
+                source: "same".to_string(),
+                text: "a".to_string(),
+            },
+        ];
+        assembled.aux = vec![
+            AuxFacet {
+                source: "same".to_string(),
+                text: "a".to_string(),
+            },
+            AuxFacet {
+                source: "same".to_string(),
+                text: "b".to_string(),
+            },
+        ];
+        assert!(entries_canonical_eq(&source, &assembled));
     }
 }

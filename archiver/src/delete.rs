@@ -200,6 +200,12 @@ pub struct DeleteReport {
     pub gc_response_sessions_row_count: i64,
 }
 
+/// 多个 session 删除完成后统一执行的维护统计。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteBatchMaintenanceReport {
+    pub gc_msg_blob_row_count: i64,
+}
+
 /// **FR4/FR5 删源四闸门流水线**：删除一个已归档 session 的全部源数据。
 ///
 /// `conn` 必须是一个**可写**连接，指向的数据库**必须是拷贝**（危险操作
@@ -233,6 +239,29 @@ pub fn delete_session(
     cold_unit_path: &Path,
     session_id: &str,
     confirmed: bool,
+) -> Result<DeleteReport, DeleteError> {
+    delete_session_with_maintenance(conn, cold_unit_path, session_id, confirmed, true)
+}
+
+/// 与 [`delete_session`] 保持完全相同的四闸门和单 session 事务边界，但把
+/// 全表 `msg_blob` 孤儿 GC 与 WAL checkpoint 延迟到
+/// [`finalize_delete_batch`]。崩溃只会暂留可幂等回收的孤儿和 WAL，不会
+/// 丢失仍被引用的数据。
+pub fn delete_session_deferred_maintenance(
+    conn: &Connection,
+    cold_unit_path: &Path,
+    session_id: &str,
+    confirmed: bool,
+) -> Result<DeleteReport, DeleteError> {
+    delete_session_with_maintenance(conn, cold_unit_path, session_id, confirmed, false)
+}
+
+fn delete_session_with_maintenance(
+    conn: &Connection,
+    cold_unit_path: &Path,
+    session_id: &str,
+    confirmed: bool,
+    maintain_immediately: bool,
 ) -> Result<DeleteReport, DeleteError> {
     // 第三闸门：显式确认。放在最前面——未确认时不该浪费一次强制校验
     // （可能很贵，逐 entry 流式比对）的开销。
@@ -306,11 +335,13 @@ pub fn delete_session(
     }
 
     conn.execute("BEGIN IMMEDIATE", [])?;
-    let outcome = run_delete_transaction(conn, session_id);
+    let outcome = run_delete_transaction_with_gc(conn, session_id, maintain_immediately);
     match outcome {
         Ok(report) => {
             conn.execute("COMMIT", [])?;
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
+            if maintain_immediately {
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
+            }
             Ok(report)
         }
         Err(err) => {
@@ -326,9 +357,10 @@ pub fn delete_session(
 
 /// 事务体：真正执行级联删除 + GC + response_sessions 清理。调用方负责
 /// BEGIN/COMMIT/ROLLBACK。
-fn run_delete_transaction(
+fn run_delete_transaction_with_gc(
     conn: &Connection,
     session_id: &str,
+    run_global_gc: bool,
 ) -> Result<DeleteReport, DeleteError> {
     let entry_ids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM entries_v2 WHERE session_id = ?1")?;
@@ -374,10 +406,14 @@ fn run_delete_transaction(
     // 全库 `NOT EXISTS` 扫描，不做「只检查本次删除涉及的 hash」的优化
     // （那个优化在极端 hash 冲突场景下可能有正确性隐患，遂不采纳，与
     // 源实现保持一致）。
-    let gc_msg_blob_row_count = conn.execute(
-        "DELETE FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
-        [],
-    )? as i64;
+    let gc_msg_blob_row_count = if run_global_gc {
+        conn.execute(
+            "DELETE FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
+            [],
+        )? as i64
+    } else {
+        0
+    };
 
     // response_sessions 处置：本计划决定「直接清理」而非「记录不清理」
     // （plan.md §6：清理成本等同一行 GC SQL，做干净的更符合
@@ -395,6 +431,37 @@ fn run_delete_transaction(
         deleted_req_msg_row_count,
         gc_msg_blob_row_count,
         gc_response_sessions_row_count,
+    })
+}
+
+/// 对一个已完成若干独立 session 删除事务的数据库统一执行一次全表孤儿
+/// GC 和 WAL checkpoint。函数可重复调用；第二次 GC 自然返回 0。
+pub fn finalize_delete_batch(
+    conn: &Connection,
+) -> Result<DeleteBatchMaintenanceReport, DeleteError> {
+    let gc_msg_blob_row_count = if table_exists(conn, "req_msg")? && table_exists(conn, "msg_blob")?
+    {
+        conn.execute("BEGIN IMMEDIATE", [])?;
+        let outcome = conn.execute(
+            "DELETE FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
+            [],
+        );
+        match outcome {
+            Ok(rows) => {
+                conn.execute("COMMIT", [])?;
+                rows as i64
+            }
+            Err(error) => {
+                let _ = conn.execute("ROLLBACK", []);
+                return Err(DeleteError::Sqlite(error));
+            }
+        }
+    } else {
+        0
+    };
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
+    Ok(DeleteBatchMaintenanceReport {
+        gc_msg_blob_row_count,
     })
 }
 
@@ -664,7 +731,11 @@ pub fn delete_merged_or_legacy_session(
     // 在这个 session 上（运维死锁，非数据丢失）。宽松版本只验证"仍可从
     // 当前 `sources` 追溯到的 entry"，跳过已经不再需要验证的部分
     // （那部分在上一次成功调用里已经验证并删除过了）。
-    verify::verify_cold_unit_against_sources_allow_partial(cold_unit_path, &verify_sources, session_id)?;
+    verify::verify_cold_unit_against_sources_allow_partial(
+        cold_unit_path,
+        &verify_sources,
+        session_id,
+    )?;
 
     // **第四闸门在部分重入场景下的口径修正**：宽松 verify 的
     // `checked_entry_count` 只统计"当前 sources 能追溯到的那部分" entry

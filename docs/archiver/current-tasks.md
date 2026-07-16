@@ -5,7 +5,7 @@
 
 ## 一句话现状
 
-Spec/Plan 定稿,Phase 0-5 实现 + 终审收尾 3 项(AC7 接通/幂等窗口/AC6)全部完成。**已对真实 history.db 首次生产运行**:24 个冷 session 归档删源(entry -46%)。物理文件回收(全量 VACUUM)由用户自己挑维护窗口执行——命令见 RUNBOOK.md。剩收尾文档。
+Spec/Plan 定稿,Phase 0-5 实现 + 终审收尾 3 项(AC7 接通/幂等窗口/AC6)全部完成。**已对真实 history.db 首次生产运行**:24 个冷 session 归档删源(entry -46%)。当前正在进行端到端极限性能优化，首轮已落 direct compare、cold locator 预载、HOT reader 缓存、批次 GC/checkpoint 和真实校验状态；固定 corpus 与实测见 `performance-optimization.md`。
 
 ## 首次生产运行结果(2026-07-16)
 

@@ -20,6 +20,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::coldunit::blocks::BlockLocator;
 use crate::coldunit::codec::{BlockCodecError, decompress_block};
 use crate::coldunit::format::{self, FormatError};
 use crate::coldunit::manifest_model::EntryManifest;
@@ -54,6 +55,9 @@ pub enum ReadError {
 
     #[error("scalars 不是 JSON object（冷单元可能已损坏）: entry_id={entry_id}")]
     ScalarsNotObject { entry_id: String },
+
+    #[error("sse_type_dict 缺少被事件引用的 type_id（冷单元可能已损坏）: {type_id}")]
+    MissingSseType { type_id: i64 },
 
     #[error("manifest msgpack 解码失败: {0}")]
     ManifestDecode(#[source] rmp_serde::decode::Error),
@@ -161,7 +165,16 @@ struct BlockCaches {
     object_blocks: BoundedBlockCache,
     manifest_blocks: BoundedBlockCache,
     sse_blocks: BoundedBlockCache,
+    decoded_objects: HashMap<i64, Value>,
+    decoded_object_raw_bytes: usize,
+    decoded_object_hits: u64,
+    decoded_object_misses: u64,
 }
+
+/// decoded `Value` cache 的 canonical 原始字节预算。实际 `Value` 堆内存会
+/// 高于 canonical bytes，但仍被这个固定预算间接限制；64MB 可覆盖大量
+/// 高频小 message/SSE/headers，又不会回到整 session 无界物化。
+const DECODED_OBJECT_RAW_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 impl BlockCaches {
     fn new() -> Self {
@@ -169,6 +182,10 @@ impl BlockCaches {
             object_blocks: BoundedBlockCache::new(READ_CACHE_CAPACITY),
             manifest_blocks: BoundedBlockCache::new(READ_CACHE_CAPACITY),
             sse_blocks: BoundedBlockCache::new(READ_CACHE_CAPACITY),
+            decoded_objects: HashMap::new(),
+            decoded_object_raw_bytes: 0,
+            decoded_object_hits: 0,
+            decoded_object_misses: 0,
         }
     }
 }
@@ -217,7 +234,11 @@ pub struct ColdUnitEntryReader {
     conn: Connection,
     caches: BlockCaches,
     session_id: String,
-    entry_ids: std::vec::IntoIter<String>,
+    entry_rows: std::vec::IntoIter<(String, Option<String>)>,
+    object_locators: HashMap<i64, BlockLocator>,
+    manifest_locators: HashMap<String, BlockLocator>,
+    sse_locators: HashMap<String, HashMap<(String, i64), BlockLocator>>,
+    sse_type_names: HashMap<i64, String>,
 }
 
 impl ColdUnitEntryReader {
@@ -233,17 +254,87 @@ impl ColdUnitEntryReader {
             )
             .unwrap_or_default();
 
-        let entry_ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT entry_id FROM manifest_entry ORDER BY entry_id")?;
-            stmt.query_map([], |row| row.get(0))?
+        let entry_rows: Vec<(String, Option<String>)> = {
+            let mut stmt =
+                conn.prepare("SELECT entry_id, session_id FROM manifest_entry ORDER BY entry_id")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?
+        };
+        let object_locators = {
+            let mut stmt =
+                conn.prepare("SELECT obj_id, block_id, offset, length FROM object_index")?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    BlockLocator {
+                        block_id: row.get(1)?,
+                        offset: row.get::<_, i64>(2)? as u64,
+                        length: row.get::<_, i64>(3)? as u64,
+                    },
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?
+        };
+        let manifest_locators = {
+            let mut stmt =
+                conn.prepare("SELECT entry_id, block_id, offset, length FROM manifest_locator")?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    BlockLocator {
+                        block_id: row.get(1)?,
+                        offset: row.get::<_, i64>(2)? as u64,
+                        length: row.get::<_, i64>(3)? as u64,
+                    },
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?
+        };
+        let sse_locators = {
+            let mut stmt = conn.prepare(
+                "SELECT entry_id, stage, attempt_index, block_id, offset, length FROM sse_locator",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        BlockLocator {
+                            block_id: row.get(3)?,
+                            offset: row.get::<_, i64>(4)? as u64,
+                            length: row.get::<_, i64>(5)? as u64,
+                        },
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut locators: HashMap<String, HashMap<(String, i64), BlockLocator>> =
+                HashMap::new();
+            for (entry_id, stage, attempt_index, locator) in rows {
+                locators
+                    .entry(entry_id)
+                    .or_default()
+                    .insert((stage, attempt_index), locator);
+            }
+            locators
+        };
+        let sse_type_names = {
+            let mut stmt = conn.prepare("SELECT type_id, type_name FROM sse_type_dict")?;
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?
         };
 
         Ok(Self {
             conn,
             caches: BlockCaches::new(),
             session_id,
-            entry_ids: entry_ids.into_iter(),
+            entry_rows: entry_rows.into_iter(),
+            object_locators,
+            manifest_locators,
+            sse_locators,
+            sse_type_names,
         })
     }
 
@@ -252,17 +343,24 @@ impl ColdUnitEntryReader {
         &self.session_id
     }
 
-    fn read_one(&mut self, entry_id: String) -> Result<AssembledEntry, ReadError> {
-        let session_id_col: Option<String> = self.conn.query_row(
-            "SELECT session_id FROM manifest_entry WHERE entry_id = ?1",
-            [&entry_id],
-            |row| row.get(0),
+    fn read_one(
+        &mut self,
+        entry_id: String,
+        session_id_col: Option<String>,
+    ) -> Result<AssembledEntry, ReadError> {
+        let manifest = read_entry_manifest(
+            &self.conn,
+            &entry_id,
+            &self.manifest_locators,
+            &mut self.caches,
         )?;
 
-        let manifest = read_entry_manifest(&self.conn, &entry_id, &mut self.caches)?;
-
-        let scalars_value =
-            read_object_value(&self.conn, manifest.scalars_obj_id, &mut self.caches)?;
+        let scalars_value = read_object_value(
+            &self.conn,
+            manifest.scalars_obj_id,
+            &self.object_locators,
+            &mut self.caches,
+        )?;
         let scalars = match scalars_value {
             Value::Object(map) => map,
             _ => {
@@ -276,8 +374,15 @@ impl ColdUnitEntryReader {
         let mut stages = Vec::new();
 
         for manifest_stage in &manifest.stages {
-            let payload =
-                rebuild_stage_payload(&self.conn, &entry_id, manifest_stage, &mut self.caches)?;
+            let payload = rebuild_stage_payload(
+                &self.conn,
+                &entry_id,
+                manifest_stage,
+                &self.object_locators,
+                &self.sse_locators,
+                &self.sse_type_names,
+                &mut self.caches,
+            )?;
             if manifest_stage.stage == "__head__" {
                 head_payload = payload;
             } else {
@@ -291,7 +396,12 @@ impl ColdUnitEntryReader {
 
         let mut aux = Vec::with_capacity(manifest.aux.len());
         for aux_entry in &manifest.aux {
-            let value = read_object_value(&self.conn, aux_entry.obj_id, &mut self.caches)?;
+            let value = read_object_value(
+                &self.conn,
+                aux_entry.obj_id,
+                &self.object_locators,
+                &mut self.caches,
+            )?;
             let text = value.as_str().unwrap_or_default().to_string();
             aux.push(crate::model::AuxFacet {
                 source: aux_entry.source.clone(),
@@ -314,8 +424,8 @@ impl Iterator for ColdUnitEntryReader {
     type Item = Result<AssembledEntry, ReadError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let entry_id = self.entry_ids.next()?;
-        Some(self.read_one(entry_id))
+        let (entry_id, session_id) = self.entry_rows.next()?;
+        Some(self.read_one(entry_id, session_id))
     }
 }
 
@@ -324,23 +434,21 @@ impl Iterator for ColdUnitEntryReader {
 fn read_entry_manifest(
     conn: &Connection,
     entry_id: &str,
+    manifest_locators: &HashMap<String, BlockLocator>,
     caches: &mut BlockCaches,
 ) -> Result<EntryManifest, ReadError> {
-    let (block_id, offset, length): (i64, i64, i64) = conn
-        .query_row(
-            "SELECT block_id, offset, length FROM manifest_locator WHERE entry_id = ?1",
-            [entry_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|_| ReadError::MissingManifestLocator {
+    let locator = manifest_locators.get(entry_id).copied().ok_or_else(|| {
+        ReadError::MissingManifestLocator {
             entry_id: entry_id.to_string(),
-        })?;
+        }
+    })?;
 
-    let block_bytes = caches
-        .manifest_blocks
-        .get_or_decompress(conn, "manifest_block", block_id)?;
-    let start = offset as usize;
-    let end = start + length as usize;
+    let block_bytes =
+        caches
+            .manifest_blocks
+            .get_or_decompress(conn, "manifest_block", locator.block_id)?;
+    let start = locator.offset as usize;
+    let end = start + locator.length as usize;
     let slice = &block_bytes[start..end];
     rmp_serde::from_slice(slice).map_err(ReadError::ManifestDecode)
 }
@@ -355,13 +463,21 @@ fn rebuild_stage_payload(
     conn: &Connection,
     entry_id: &str,
     manifest_stage: &crate::coldunit::manifest_model::ManifestStageEntry,
+    object_locators: &HashMap<i64, BlockLocator>,
+    sse_locators: &HashMap<String, HashMap<(String, i64), BlockLocator>>,
+    sse_type_names: &HashMap<i64, String>,
     caches: &mut BlockCaches,
 ) -> Result<Value, ReadError> {
-    let skeleton = read_object_value(conn, manifest_stage.skeleton_obj_id, caches)?;
+    let skeleton = read_object_value(
+        conn,
+        manifest_stage.skeleton_obj_id,
+        object_locators,
+        caches,
+    )?;
 
     let mut units_by_key: HashMap<String, Vec<(i64, Value)>> = HashMap::new();
     for r in &manifest_stage.refs {
-        let clean_value = read_object_value(conn, r.obj_id, caches)?;
+        let clean_value = read_object_value(conn, r.obj_id, object_locators, caches)?;
         let value = match &r.overlay {
             None => clean_value,
             Some(overlay) => {
@@ -385,11 +501,17 @@ fn rebuild_stage_payload(
         })
         .collect();
 
+    let sse_context = SseReadContext {
+        object_locators,
+        sse_locators,
+        sse_type_names,
+    };
     let sse_by_pointer = read_sse_events_for_stage(
         conn,
         entry_id,
         &manifest_stage.stage,
         manifest_stage.attempt_index,
+        &sse_context,
         caches,
     )?;
 
@@ -398,6 +520,12 @@ fn rebuild_stage_payload(
         &units_by_key,
         &sse_by_pointer,
     ))
+}
+
+struct SseReadContext<'a> {
+    object_locators: &'a HashMap<i64, BlockLocator>,
+    sse_locators: &'a HashMap<String, HashMap<(String, i64), BlockLocator>>,
+    sse_type_names: &'a HashMap<i64, String>,
 }
 
 /// 读取一个 (entry_id, stage, attempt_index) 对应的 sse 事件列（若存在）：
@@ -415,25 +543,24 @@ fn read_sse_events_for_stage(
     entry_id: &str,
     stage: &str,
     attempt_index: i64,
+    context: &SseReadContext<'_>,
     caches: &mut BlockCaches,
 ) -> Result<HashMap<String, Vec<Value>>, ReadError> {
-    let locator: Option<(i64, i64, i64)> = conn
-        .query_row(
-            "SELECT block_id, offset, length FROM sse_locator WHERE entry_id = ?1 AND stage = ?2 AND attempt_index = ?3",
-            rusqlite::params![entry_id, stage, attempt_index],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok();
+    let locator = context
+        .sse_locators
+        .get(entry_id)
+        .and_then(|entry_locators| entry_locators.get(&(stage.to_string(), attempt_index)))
+        .copied();
 
-    let Some((block_id, offset, length)) = locator else {
+    let Some(locator) = locator else {
         return Ok(HashMap::new());
     };
 
     let block_bytes = caches
         .sse_blocks
-        .get_or_decompress(conn, "sse_block", block_id)?;
-    let start = offset as usize;
-    let end = start + length as usize;
+        .get_or_decompress(conn, "sse_block", locator.block_id)?;
+    let start = locator.offset as usize;
+    let end = start + locator.length as usize;
     let slice = &block_bytes[start..end];
     let entry_sse: crate::coldunit::manifest_model::EntrySseEvents =
         rmp_serde::from_slice(slice).map_err(ReadError::ManifestDecode)?;
@@ -442,19 +569,18 @@ fn read_sse_events_for_stage(
     for event in &entry_sse.events {
         let type_name = match event.type_id {
             None => None,
-            Some(id) => {
-                let name: String = conn.query_row(
-                    "SELECT type_name FROM sse_type_dict WHERE type_id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )?;
-                Some(name)
-            }
+            Some(id) => Some(
+                context
+                    .sse_type_names
+                    .get(&id)
+                    .cloned()
+                    .ok_or(ReadError::MissingSseType { type_id: id })?,
+            ),
         };
         let raw = if let Some(inline) = &event.raw_inline {
             Some(String::from_utf8_lossy(inline).into_owned())
         } else if let Some(obj_id) = event.raw_obj_id {
-            let value = read_object_value(conn, obj_id, caches)?;
+            let value = read_object_value(conn, obj_id, context.object_locators, caches)?;
             value.as_str().map(|s| s.to_string())
         } else {
             None
@@ -483,21 +609,132 @@ fn read_sse_events_for_stage(
 fn read_object_value(
     conn: &Connection,
     obj_id: i64,
+    object_locators: &HashMap<i64, BlockLocator>,
     caches: &mut BlockCaches,
 ) -> Result<Value, ReadError> {
-    let (block_id, offset, length): (i64, i64, i64) = conn
-        .query_row(
-            "SELECT block_id, offset, length FROM object_index WHERE obj_id = ?1",
-            [obj_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|_| ReadError::MissingObject { obj_id })?;
+    if let Some(value) = caches.decoded_objects.get(&obj_id) {
+        caches.decoded_object_hits += 1;
+        return Ok(value.clone());
+    }
+    caches.decoded_object_misses += 1;
 
-    let block_bytes = caches
-        .object_blocks
-        .get_or_decompress(conn, "object_block", block_id)?;
-    let start = offset as usize;
-    let end = start + length as usize;
+    let locator = object_locators
+        .get(&obj_id)
+        .copied()
+        .ok_or(ReadError::MissingObject { obj_id })?;
+
+    let block_bytes =
+        caches
+            .object_blocks
+            .get_or_decompress(conn, "object_block", locator.block_id)?;
+    let start = locator.offset as usize;
+    let end = start + locator.length as usize;
     let slice = &block_bytes[start..end];
-    rmp_serde::from_slice(slice).map_err(ReadError::UnitDecode)
+    let value: Value = rmp_serde::from_slice(slice).map_err(ReadError::UnitDecode)?;
+    let raw_length = locator.length as usize;
+    if raw_length <= DECODED_OBJECT_RAW_BUDGET_BYTES
+        && caches.decoded_object_raw_bytes
+            <= DECODED_OBJECT_RAW_BUDGET_BYTES.saturating_sub(raw_length)
+    {
+        caches.decoded_object_raw_bytes += raw_length;
+        caches.decoded_objects.insert(obj_id, value.clone());
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coldunit::writer::write_cold_unit;
+    use crate::ledger::SourceTier;
+    use crate::model::Entry;
+    use serde_json::json;
+
+    #[test]
+    fn entry_reader_preloads_all_locator_tables_and_sse_dictionary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db");
+        let entry = Entry {
+            id: "e1".to_string(),
+            session_id: Some("s1".to_string()),
+            scalars: serde_json::Map::new(),
+            head_payload: json!({
+                "messages": [{"role": "user", "content": "hello"}],
+                "sseEvents": [{"offsetMs": 1, "type": "message", "raw": "a sufficiently long raw event"}]
+            }),
+            stages: Vec::new(),
+            aux: Vec::new(),
+        };
+        let handle = write_cold_unit(&path, "s1", [entry], SourceTier::Hot).unwrap();
+        assert!(handle.stats.unique_object_count > 0);
+
+        let reader = ColdUnitEntryReader::open(&path).unwrap();
+        assert_eq!(reader.entry_rows.len(), 1);
+        assert_eq!(reader.manifest_locators.len(), 1);
+        assert_eq!(
+            reader.object_locators.len(),
+            handle.stats.unique_object_count
+        );
+        assert_eq!(reader.sse_locators.len(), 1);
+        assert_eq!(reader.sse_type_names.len(), 1);
+    }
+
+    #[test]
+    fn entry_reader_rejects_missing_sse_type_dictionary_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db");
+        let entry = Entry {
+            id: "e1".to_string(),
+            session_id: Some("s1".to_string()),
+            scalars: serde_json::Map::new(),
+            head_payload: json!({
+                "sseEvents": [{"offsetMs": 1, "type": "message", "raw": "event"}]
+            }),
+            stages: Vec::new(),
+            aux: Vec::new(),
+        };
+        write_cold_unit(&path, "s1", [entry], SourceTier::Hot).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM sse_type_dict", []).unwrap();
+        drop(conn);
+
+        let mut reader = ColdUnitEntryReader::open(&path).unwrap();
+        assert!(matches!(
+            reader.next().unwrap(),
+            Err(ReadError::MissingSseType { .. })
+        ));
+    }
+
+    #[test]
+    fn entry_reader_caches_decoded_objects_across_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db");
+        let make_entry = |id: &str| Entry {
+            id: id.to_string(),
+            session_id: Some("s1".to_string()),
+            scalars: serde_json::Map::new(),
+            head_payload: json!({
+                "messages": [{"role": "user", "content": "shared message"}]
+            }),
+            stages: Vec::new(),
+            aux: Vec::new(),
+        };
+        write_cold_unit(
+            &path,
+            "s1",
+            [make_entry("e1"), make_entry("e2")],
+            SourceTier::Hot,
+        )
+        .unwrap();
+
+        let mut reader = ColdUnitEntryReader::open(&path).unwrap();
+        reader.next().unwrap().unwrap();
+        let misses_after_first = reader.caches.decoded_object_misses;
+        reader.next().unwrap().unwrap();
+        assert!(reader.caches.decoded_object_hits > 0);
+        assert!(
+            reader.caches.decoded_object_misses <= misses_after_first + 1,
+            "第二个高度重复 entry 不应重新解码全部对象"
+        );
+    }
 }

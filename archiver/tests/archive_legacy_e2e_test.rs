@@ -91,7 +91,11 @@ fn make_tier1_db_with_tier2_manifest(dir: &Path, entry_ids: &[String]) -> std::p
 }
 
 fn read_real_entry_ids() -> Vec<String> {
-    let conn = Connection::open_with_flags(golden_seal_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let conn = Connection::open_with_flags(
+        golden_seal_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     archiver::db::seal_reader::read_v2_entry_ids(&conn, GOLDEN_SEAL_FILE).unwrap()
 }
 
@@ -113,10 +117,20 @@ fn archive_legacy_dry_run_writes_cold_unit_without_touching_source() {
     let cold_unit_dir = dir.path().join("cold");
     let ledger_db = dir.path().join("ledger.db");
 
-    let report = run_archive_legacy(&hot_db, &tier1_db, dir.path(), &cold_unit_dir, &ledger_db, false)
-        .expect("archive-legacy dry-run 应成功");
+    let report = run_archive_legacy(
+        &hot_db,
+        &tier1_db,
+        dir.path(),
+        &cold_unit_dir,
+        &ledger_db,
+        false,
+    )
+    .expect("archive-legacy dry-run 应成功");
 
-    assert_eq!(report.processed_session_ids, vec![REAL_SESSION_ID.to_string()]);
+    assert_eq!(
+        report.processed_session_ids,
+        vec![REAL_SESSION_ID.to_string()]
+    );
     assert_eq!(report.session_reports.len(), 1);
     let session_report = &report.session_reports[0];
     assert_eq!(session_report.tier2_count, 14);
@@ -144,6 +158,7 @@ fn archive_legacy_dry_run_writes_cold_unit_without_touching_source() {
     let ledger = archiver::ledger::LedgerStore::open(&ledger_db).unwrap();
     let record = ledger.get(REAL_SESSION_ID).unwrap().unwrap();
     assert_eq!(record.state, LedgerState::ArchivedNotDeleted);
+    assert_eq!(record.verify_passed, Some(true));
 }
 
 #[test]
@@ -161,11 +176,24 @@ fn archive_legacy_confirmed_reclaims_seal_file_and_tier2_manifest() {
     let cold_unit_dir = dir.path().join("cold");
     let ledger_db = dir.path().join("ledger.db");
 
-    let report = run_archive_legacy(&hot_db, &tier1_db, dir.path(), &cold_unit_dir, &ledger_db, true)
-        .expect("archive-legacy --confirm 应成功");
+    let report = run_archive_legacy(
+        &hot_db,
+        &tier1_db,
+        dir.path(),
+        &cold_unit_dir,
+        &ledger_db,
+        true,
+    )
+    .expect("archive-legacy --confirm 应成功");
 
-    assert_eq!(report.processed_session_ids, vec![REAL_SESSION_ID.to_string()]);
-    assert!(report.session_reports[0].deleted, "confirm=true 应执行跨层删除");
+    assert_eq!(
+        report.processed_session_ids,
+        vec![REAL_SESSION_ID.to_string()]
+    );
+    assert!(
+        report.session_reports[0].deleted,
+        "confirm=true 应执行跨层删除"
+    );
 
     // 冷单元完好。
     let cold_path = cold_unit_dir.join(format!("{REAL_SESSION_ID}.db"));
@@ -173,7 +201,10 @@ fn archive_legacy_confirmed_reclaims_seal_file_and_tier2_manifest() {
     assert_eq!(assembled.entries.len(), 14);
 
     // TIER-2 seal 文件（临时拷贝）应被物理删除。
-    assert!(!seal_copy_path.exists(), "confirm=true 应物理删除 TIER-2 seal 文件（拷贝）");
+    assert!(
+        !seal_copy_path.exists(),
+        "confirm=true 应物理删除 TIER-2 seal 文件（拷贝）"
+    );
 
     // tier2_manifest 索引行应被清理。
     let tier1_conn = Connection::open(&tier1_db).unwrap();
@@ -212,12 +243,28 @@ fn archive_legacy_resume_after_confirm_skips_already_deleted_session() {
     let cold_unit_dir = dir.path().join("cold");
     let ledger_db = dir.path().join("ledger.db");
 
-    run_archive_legacy(&hot_db, &tier1_db, dir.path(), &cold_unit_dir, &ledger_db, true).unwrap();
+    run_archive_legacy(
+        &hot_db,
+        &tier1_db,
+        dir.path(),
+        &cold_unit_dir,
+        &ledger_db,
+        true,
+    )
+    .unwrap();
 
     // 重跑（幂等重入，NFR6）：session 已到 Deleted，且 tier2_manifest 里
     // 已无该 session 的行——枚举器不会再把它纳入 worklist，
     // processed_session_ids 应为空。
-    let second_run = run_archive_legacy(&hot_db, &tier1_db, dir.path(), &cold_unit_dir, &ledger_db, true).unwrap();
+    let second_run = run_archive_legacy(
+        &hot_db,
+        &tier1_db,
+        dir.path(),
+        &cold_unit_dir,
+        &ledger_db,
+        true,
+    )
+    .unwrap();
     assert!(
         second_run.processed_session_ids.is_empty(),
         "已删除的 session 不应再出现在 worklist 里（TIER-2 索引已清，HOT/TIER-1 均无残留）"

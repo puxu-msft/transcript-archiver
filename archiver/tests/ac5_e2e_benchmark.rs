@@ -20,7 +20,7 @@
 //! **默认 `#[ignore]`**（不进常规 `cargo test`/CI）：显式执行
 //! `cargo test --release --test ac5_e2e_benchmark -- --ignored --nocapture`
 //! 手动跑一次，产出记录进 Phase 5 交付报告，不进 CI 单测（跑分钟级、
-//! GB 级数据）。
+//! GB 级数据）。设置 `ARCHIVER_BENCHMARK_DB` 时优先读取仓库外冻结 corpus。
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -38,6 +38,9 @@ const TOP3_SESSION_IDS: &[&str] = &[
 ];
 
 fn real_history_db_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ARCHIVER_BENCHMARK_DB").map(PathBuf::from) {
+        return path.exists().then_some(path);
+    }
     let path = dirs_home().join(".local/share/copilot-api/history.db");
     if path.exists() { Some(path) } else { None }
 }
@@ -61,11 +64,37 @@ fn read_vm_hwm_kb() -> Option<u64> {
 
 /// 只读抽取 top-3 session 的相关行到一个全新临时 sqlite 文件（危险操作
 /// 红线：源库全程 `mode=ro` ATTACH，只读，不写）。返回抽取产物路径。
+///
+/// 必须复制原始 table DDL 和显式 index，不能用 `CREATE TABLE AS SELECT`：
+/// CTAS 会丢失 `entries_v2.id` 主键和关联表复合主键，使 verify 的逐 entry
+/// 查询从索引点查退化成全表扫描，基准会被测试夹具本身严重放大。
 fn extract_top3_to_copy(real_db_path: &Path, dest_path: &Path) {
     let conn = Connection::open(dest_path).expect("create destination copy db");
     let attach_uri = format!("file:{}?mode=ro", real_db_path.display());
     conn.execute("ATTACH DATABASE ?1 AS src", [attach_uri])
         .expect("ATTACH 只读源库应成功");
+
+    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+        .unwrap();
+    let tables = [
+        "entries_v2",
+        "entry_stages",
+        "req_aux",
+        "req_msg",
+        "msg_blob",
+        "response_sessions",
+    ];
+    for table in tables {
+        let create_sql: String = conn
+            .query_row(
+                "SELECT sql FROM src.sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| panic!("读取源表 {table} DDL 失败: {error}"));
+        conn.execute_batch(&create_sql)
+            .unwrap_or_else(|error| panic!("创建目标表 {table} 失败: {error}"));
+    }
 
     let session_id_list = TOP3_SESSION_IDS
         .iter()
@@ -74,27 +103,30 @@ fn extract_top3_to_copy(real_db_path: &Path, dest_path: &Path) {
         .join(",");
 
     conn.execute_batch(&format!(
-        "CREATE TABLE entries_v2 AS SELECT * FROM src.entries_v2 WHERE 0;
-         CREATE TABLE entry_stages AS SELECT * FROM src.entry_stages WHERE 0;
-         CREATE TABLE req_aux AS SELECT * FROM src.req_aux WHERE 0;
-         CREATE TABLE req_msg AS SELECT * FROM src.req_msg WHERE 0;
-         CREATE TABLE msg_blob AS SELECT * FROM src.msg_blob WHERE 0;
-         CREATE TABLE response_sessions AS SELECT * FROM src.response_sessions WHERE 0;
-
-         INSERT INTO entries_v2 SELECT * FROM src.entries_v2 WHERE session_id IN ({session_id_list});
+        "INSERT INTO entries_v2 SELECT * FROM src.entries_v2 WHERE session_id IN ({session_id_list});
          INSERT INTO entry_stages SELECT * FROM src.entry_stages WHERE entry_id IN (SELECT id FROM entries_v2);
          INSERT INTO req_aux SELECT * FROM src.req_aux WHERE req_id IN (SELECT id FROM entries_v2);
          INSERT INTO req_msg SELECT * FROM src.req_msg WHERE req_id IN (SELECT id FROM entries_v2);
          INSERT INTO msg_blob SELECT * FROM src.msg_blob WHERE hash IN (SELECT hash FROM req_msg);
-         INSERT INTO response_sessions SELECT * FROM src.response_sessions WHERE session_id IN (SELECT DISTINCT session_id FROM entries_v2);
-
-         CREATE INDEX idx_entries_v2_session ON entries_v2(session_id, started_at DESC);
-         CREATE INDEX idx_entry_stages_entry ON entry_stages(entry_id);
-         CREATE INDEX idx_req_msg_hash ON req_msg(hash);
-         CREATE INDEX idx_req_aux_src ON req_aux(source);
-         PRAGMA auto_vacuum = INCREMENTAL;"
+         INSERT INTO response_sessions SELECT * FROM src.response_sessions WHERE session_id IN (SELECT DISTINCT session_id FROM entries_v2);"
     ))
     .expect("抽取 top-3 session 到临时拷贝应成功");
+
+    let index_sql: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sql FROM src.sqlite_master WHERE type='index' AND tbl_name IN ('entries_v2','entry_stages','req_aux','req_msg','msg_blob','response_sessions') AND sql IS NOT NULL ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for sql in index_sql {
+        conn.execute_batch(&sql)
+            .unwrap_or_else(|error| panic!("创建源索引副本失败: {error}; SQL={sql}"));
+    }
 
     conn.execute("DETACH DATABASE src", [])
         .expect("DETACH 应成功");
@@ -118,8 +150,13 @@ fn ac5_end_to_end_full_pipeline_benchmark() {
 
     let present_ids: Vec<String> = {
         let conn = Connection::open(&hot_copy_path).unwrap();
-        let mut stmt = conn.prepare("SELECT DISTINCT session_id FROM entries_v2").unwrap();
-        stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT session_id FROM entries_v2")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
     };
     if present_ids.is_empty() {
         println!("跳过：本机 history.db 未找到任何 top-3 采样 session（可能已被归档/删除）");
@@ -141,8 +178,15 @@ fn ac5_end_to_end_full_pipeline_benchmark() {
 
     // `confirm = true`：完整走到删源（AC5 端到端要求覆盖强制
     // verify+删除，不是只测写冷单元）。
-    let report = run_archive(&hot_copy_path, None, cutoff_ms, &cold_unit_dir, true, &ledger_db)
-        .expect("完整归档流水线（select→写→verify→删除→ledger）应成功");
+    let report = run_archive(
+        &hot_copy_path,
+        None,
+        cutoff_ms,
+        &cold_unit_dir,
+        true,
+        &ledger_db,
+    )
+    .expect("完整归档流水线（select→写→verify→删除→ledger）应成功");
 
     let elapsed = start.elapsed();
     let after_hwm = read_vm_hwm_kb();
@@ -153,6 +197,13 @@ fn ac5_end_to_end_full_pipeline_benchmark() {
     for obs in &report.observability {
         println!("  {obs}");
     }
+    println!(
+        "批次 GC/checkpoint 耗时: {}",
+        report
+            .batch_maintenance_elapsed_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| "n/a".to_string())
+    );
     if let (Some(b), Some(a)) = (baseline_hwm, after_hwm) {
         let delta_mb = a.saturating_sub(b) as f64 / 1024.0;
         println!("VmHWM: baseline={b}KB after={a}KB delta={:.2}MB", delta_mb);
@@ -165,9 +216,17 @@ fn ac5_end_to_end_full_pipeline_benchmark() {
             "  ledger: session={} state={:?} 压缩比={}",
             record.session_id,
             record.state,
-            record.compression_ratio().map(|r| format!("{r:.2}x")).unwrap_or_else(|| "n/a".to_string())
+            record
+                .compression_ratio()
+                .map(|r| format!("{r:.2}x"))
+                .unwrap_or_else(|| "n/a".to_string())
         );
-        assert_eq!(record.state, LedgerState::Deleted, "session {} 应完整走到 Deleted 状态", record.session_id);
+        assert_eq!(
+            record.state,
+            LedgerState::Deleted,
+            "session {} 应完整走到 Deleted 状态",
+            record.session_id
+        );
     }
 
     // AC5 验收：≤5min（整个批次，非单 session——本测试覆盖的是"完整

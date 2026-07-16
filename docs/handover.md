@@ -25,7 +25,8 @@
 | 闲置至少 1 小时、HOT-only | 32 session、11,663 entry、约 6.11 GiB | `blob_gz + entry_stages.blob_gz` 压缩源字节 |
 | 闲置至少 1 小时、跨层分裂 | 13 session、5,814 entry、约 4.46 GiB | 同上 |
 | Rust CAS 冷单元聚合压缩比 | 26.85× | 分母为真实 top-3 最大 session 的 `entries_v2.blob_gz + entry_stages.blob_gz` 长度之和，不含 SQLite overhead；这是保守重型样本，不是全库外推值 |
-| Rust 端到端单 session | 最慢 67.3 秒；冷启首个 session 的 VmHWM 增量约 359 MB | 写、强校验、删除、ledger 全链路；同进程后续 session 复用内存 |
+| Rust 单 session 写入阶段 | 历史 top-3 基准最慢 67.3 秒；冷启首个 session 的 VmHWM 增量约 359 MB | 旧 `SessionObservability.elapsed_ms` 在 delete 前记录，只覆盖源读取、写冷单元和 ledger 的 pre-delete 部分，不能再称为端到端耗时 |
+| Rust top-3 完整端到端批次 | 2026-07-16 首轮优化后 189.33 秒；VmHWM 观测增量约 448.11 MB | 固定、保留原始索引的 top-3 corpus；覆盖 select、写、删除前强校验、删除、ledger、批次 GC/checkpoint；相对同 corpus 的 `21fc35a` 基线 526.73 秒下降 64.1% |
 
 PoC 对真实样本的进一步结论：message 出现中约 99.8% 是副本；剥离 `cache_control`/`ephemeral` 漂移后，会话仍有约 9%～26% 的真实结构性分叉，因此会话是 DAG，不是线性 append-only 日志。显式内容寻址去重相对当前 16 MB window 的 TS v2 seal 胜约 2～4×；即使把窗口扩大到 128 MB，CAS 仍胜约 1.67～2.05×，且不会受跨列流、分叉距离和窗口上限影响。
 
@@ -473,10 +474,10 @@ archiver verify-integrity \
 
 1. 把 `incremental_reclaim()` 接到 HOT 和 merged 批次结束位置，或提供独立 `reclaim` 子命令。
 2. 修正 `archive` help 中“空间回收”与实际编排不一致。
-3. 统一 `archive-legacy` 的默认行为、help 和实现：明确是纯 dry-run、prepare-only，还是 write+verify/no-delete。
+3. ✅ 已完成：`archive-legacy` 默认行为统一为 write+verify/no-delete，CLI help 已同步；`--confirm` 才跨层删除。
 4. 使用已有 `fs4` 实现单实例 advisory lock。
 5. 为 `cutoff-ms` 增加 `--hot-days` 或 duration 配置糖衣，减少运维时间戳错误。
-6. 修正普通 `archive` 不带 `--confirm` 时的校验语义：当前路径未执行 source-vs-cold verify，却把 ledger `verify_passed` 写为 true。应真正调用 `verify_cold_unit_against_source()`，或把字段保持为 `None` 并修正 help；不得伪造已校验状态。
+6. ✅ 已完成：普通 `archive` 不带 `--confirm` 时真正执行 source-vs-cold verify 后才把 ledger `verify_passed` 写为 true；`--confirm` 时由删除紧前校验通过后写 true。
 
 ## 11. 分阶段实施路线
 

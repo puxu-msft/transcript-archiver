@@ -90,11 +90,44 @@ pub fn entries_v2_columns(conn: &Connection) -> Result<Vec<String>, HotReadError
     Ok(cols)
 }
 
+/// 在同一连接上重复读取 entry 时复用一次 `entries_v2` schema 探测结果。
+/// SQL statement 由 rusqlite 的连接缓存复用，避免每 entry 重跑
+/// `PRAGMA table_info` 和重复编译固定查询。
+pub struct HotEntryReader<'conn> {
+    conn: &'conn Connection,
+    columns: Vec<String>,
+}
+
+impl<'conn> HotEntryReader<'conn> {
+    pub fn new(conn: &'conn Connection) -> Result<Self, HotReadError> {
+        Ok(Self {
+            conn,
+            columns: entries_v2_columns(conn)?,
+        })
+    }
+
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    pub fn read_entry(&self, entry_id: &str) -> Result<Entry, HotReadError> {
+        read_entry_with_columns(self.conn, &self.columns, entry_id)
+    }
+}
+
 /// 读取单个 entry：`entries_v2` 一行 + 其全部 `entry_stages`（已展开
 /// `request_group`）+ `req_aux`（4 facet），组装成内部 [`Entry`]。
 pub fn read_entry(conn: &Connection, entry_id: &str) -> Result<Entry, HotReadError> {
     let columns = entries_v2_columns(conn)?;
-    let (scalars, blob_gz) = read_entries_v2_row(conn, &columns, entry_id)?;
+    read_entry_with_columns(conn, &columns, entry_id)
+}
+
+fn read_entry_with_columns(
+    conn: &Connection,
+    columns: &[String],
+    entry_id: &str,
+) -> Result<Entry, HotReadError> {
+    let (scalars, blob_gz) = read_entries_v2_row(conn, columns, entry_id)?;
 
     let head_payload = codec::decompress_json(&blob_gz).map_err(|source| HotReadError::Codec {
         entry_id: Some(entry_id.to_string()),
@@ -138,7 +171,7 @@ fn read_entries_v2_row(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {column_list} FROM entries_v2 WHERE id = ?1");
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
 
     let mut map = Map::new();
     let mut blob_gz: Option<Vec<u8>> = None;
@@ -203,7 +236,7 @@ fn read_stage_payloads(
     conn: &Connection,
     entry_id: &str,
 ) -> Result<Vec<StagePayload>, HotReadError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT stage, attempt_index, blob_gz FROM entry_stages WHERE entry_id = ?1 ORDER BY stage, attempt_index",
     )?;
     let rows = stmt
@@ -277,7 +310,7 @@ fn read_stage_payloads(
 /// 读取一个 entry 的全部 `req_aux` facet 行（原样保留，不做派生重算）。
 fn read_aux_facets(conn: &Connection, entry_id: &str) -> Result<Vec<AuxFacet>, HotReadError> {
     let mut stmt =
-        conn.prepare("SELECT source, text FROM req_aux WHERE req_id = ?1 ORDER BY source")?;
+        conn.prepare_cached("SELECT source, text FROM req_aux WHERE req_id = ?1 ORDER BY source")?;
     let rows = stmt
         .query_map([entry_id], |row| {
             Ok(AuxFacet {
@@ -417,6 +450,27 @@ mod tests {
         assert!(entry.is_legacy());
         assert_eq!(entry.head_payload, head);
         assert!(entry.stages.is_empty());
+    }
+
+    #[test]
+    fn hot_entry_reader_reuses_one_schema_snapshot_for_multiple_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db_with_request_group(dir.path());
+        let conn = Connection::open(path).unwrap();
+        let reader = HotEntryReader::new(&conn).unwrap();
+        assert_eq!(reader.columns(), entries_v2_columns(&conn).unwrap());
+        assert_eq!(reader.read_entry("e1").unwrap().id, "e1");
+
+        conn.execute("ALTER TABLE entries_v2 ADD COLUMN added_later TEXT", [])
+            .unwrap();
+        assert!(
+            !reader
+                .columns()
+                .iter()
+                .any(|column| column == "added_later"),
+            "reader 生命周期内应复用创建时的 schema 快照"
+        );
+        assert_eq!(reader.read_entry("e1").unwrap().id, "e1");
     }
 
     #[test]

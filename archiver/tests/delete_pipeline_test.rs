@@ -15,7 +15,10 @@ use std::path::Path;
 
 use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::hot::{list_entry_ids, read_entry};
-use archiver::delete::{DeleteError, delete_session, dry_run, incremental_reclaim};
+use archiver::delete::{
+    DeleteError, delete_session, delete_session_deferred_maintenance, dry_run,
+    finalize_delete_batch, incremental_reclaim,
+};
 use archiver::ledger::SourceTier;
 use archiver::model::Entry;
 use archiver::verify::verify_cold_unit_against_source;
@@ -134,13 +137,7 @@ fn full_pipeline_deletes_cascades_gc_orphans_cleans_response_sessions_and_shrink
     let size_before_delete = std::fs::metadata(&db_path).unwrap().len();
 
     let cold_path = dir.path().join("cold.db");
-    write_cold_unit(
-        &cold_path,
-        &session_id,
-        entries,
-        SourceTier::Hot,
-    )
-    .unwrap();
+    write_cold_unit(&cold_path, &session_id, entries, SourceTier::Hot).unwrap();
 
     let write_conn = Connection::open(&db_path).unwrap();
     let delete_report = delete_session(&write_conn, &cold_path, &session_id, true).unwrap();
@@ -259,6 +256,48 @@ fn full_pipeline_deletes_cascades_gc_orphans_cleans_response_sessions_and_shrink
 }
 
 #[test]
+fn deferred_batch_maintenance_keeps_orphans_until_one_final_gc_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = setup_writable_copy(dir.path());
+    let (session_id, entries) = first_session_entries(&db_path);
+    let entry_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+    let conn = Connection::open(&db_path).unwrap();
+    attach_msg_blob_rows_for_session(&conn, &entry_ids);
+
+    let cold_path = dir.path().join("cold.db");
+    write_cold_unit(&cold_path, &session_id, entries, SourceTier::Hot).unwrap();
+
+    let report = delete_session_deferred_maintenance(&conn, &cold_path, &session_id, true).unwrap();
+    assert_eq!(report.deleted_entry_count as usize, entry_ids.len());
+    assert_eq!(report.gc_msg_blob_row_count, 0);
+
+    let orphan_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphan_count, entry_ids.len() as i64 + 1);
+
+    let maintenance = finalize_delete_batch(&conn).unwrap();
+    assert_eq!(maintenance.gc_msg_blob_row_count, orphan_count);
+    let repeated_maintenance = finalize_delete_batch(&conn).unwrap();
+    assert_eq!(
+        repeated_maintenance.gc_msg_blob_row_count, 0,
+        "批次维护重跑必须幂等收敛"
+    );
+    let remaining_orphans: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM msg_blob WHERE NOT EXISTS (SELECT 1 FROM req_msg WHERE req_msg.hash = msg_blob.hash)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_orphans, 0);
+}
+
+#[test]
 fn only_dry_run_leaves_source_data_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = setup_writable_copy(dir.path());
@@ -285,13 +324,7 @@ fn verified_but_not_confirmed_leaves_source_data_untouched() {
     let expected_count = entries.len();
 
     let cold_path = dir.path().join("cold.db");
-    write_cold_unit(
-        &cold_path,
-        &session_id,
-        entries,
-        SourceTier::Hot,
-    )
-    .unwrap();
+    write_cold_unit(&cold_path, &session_id, entries, SourceTier::Hot).unwrap();
 
     // 独立验证一遍：校验确实能通过（证明「校验通过」这个前提成立，
     // 不是靠校验本身失败才侥幸保住数据）。
@@ -327,13 +360,7 @@ fn confirmed_but_cold_unit_not_fully_persisted_leaves_source_data_untouched() {
     let expected_count = entries.len();
 
     let cold_path = dir.path().join("cold.db");
-    write_cold_unit(
-        &cold_path,
-        &session_id,
-        entries,
-        SourceTier::Hot,
-    )
-    .unwrap();
+    write_cold_unit(&cold_path, &session_id, entries, SourceTier::Hot).unwrap();
 
     // 模拟「确认了但冷单元还没落盘完成」的半途中断：截断冷单元文件末尾
     // 字节，破坏其 sqlite 文件完整性（模拟写入进程在 fsync/commit 完成前

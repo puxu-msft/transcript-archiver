@@ -13,7 +13,8 @@
 //! **默认 `#[ignore]`**（不进常规 `cargo test`/CI，避免每次跑测试都读取
 //! GB 级真实数据、拖慢常规反馈循环）：显式执行 `cargo test --release
 //! --test top3_sessions_benchmark -- --ignored --nocapture` 手动跑一次，
-//! 产出记录进 Phase 2 交付报告。
+//! 产出记录进 Phase 2 交付报告。设置 `ARCHIVER_BENCHMARK_DB` 时优先读取
+//! 仓库外的冻结 corpus；未设置时才退化到在线 `history.db`。
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -28,6 +29,9 @@ use archiver::ledger::SourceTier;
 /// 而不是失败——这是一次性人工基准，不是必须在任何环境都能跑的自动化
 /// 断言。
 fn real_history_db_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ARCHIVER_BENCHMARK_DB").map(PathBuf::from) {
+        return path.exists().then_some(path);
+    }
     let path = dirs_home().join(".local/share/copilot-api/history.db");
     if path.exists() { Some(path) } else { None }
 }

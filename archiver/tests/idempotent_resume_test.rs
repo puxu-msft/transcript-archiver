@@ -55,6 +55,11 @@ fn resume_after_archived_not_deleted_reaches_deleted_without_rewriting_cold_unit
     let ledger = LedgerStore::open(&ledger_db).unwrap();
     let record = ledger.get("s1").unwrap().unwrap();
     assert_eq!(record.state, LedgerState::ArchivedNotDeleted);
+    assert_eq!(
+        record.verify_passed,
+        Some(true),
+        "prepare-only 路径必须真的完成强校验后才能记录 verify_passed"
+    );
 
     // 第二步：用 resume 推进——应该跳过"写冷单元"（已完成），直接走
     // 删源，最终到 Deleted。
@@ -71,6 +76,7 @@ fn resume_after_archived_not_deleted_reaches_deleted_without_rewriting_cold_unit
 
     let final_record = ledger.get("s1").unwrap().unwrap();
     assert_eq!(final_record.state, LedgerState::Deleted);
+    assert_eq!(final_record.verify_passed, Some(true));
     assert!(final_record.deleted_at_ms.is_some());
 
     // 源数据应已被删除。
@@ -132,6 +138,8 @@ fn observability_report_contains_compression_ratio_dedup_rate_collisions_elapsed
     // 无碰撞），耗时应 >= 0（微秒级 fixture 可能耗时为 0ms，用 >= 而非 >）。
     assert_eq!(obs.collisions, 0);
     let _ = obs.elapsed_ms; // 字段存在性检查（类型层面已保证）。
+    assert!(obs.delete_elapsed_ms.is_none());
+    assert!(report.batch_maintenance_elapsed_ms.is_none());
 }
 
 #[test]
@@ -150,5 +158,6 @@ fn ledger_status_lists_all_records_with_current_state() {
     assert_eq!(session_ids, vec!["s1", "s2"]);
     for record in &records {
         assert_eq!(record.state, LedgerState::ArchivedNotDeleted);
+        assert_eq!(record.verify_passed, Some(true));
     }
 }

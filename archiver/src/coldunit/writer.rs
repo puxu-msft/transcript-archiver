@@ -230,6 +230,7 @@ pub struct SessionWriter {
     next_sse_type_id: i64,
     flushed_block_cache: FlushedBlockCache,
     source_bytes: u64,
+    estimate_source_bytes: bool,
     manifest_buffer: EntryBlockBuffer<String>,
     sse_buffer: EntryBlockBuffer<LocatorKey>,
 }
@@ -248,6 +249,28 @@ impl SessionWriter {
         path: impl AsRef<Path>,
         session_id: &str,
         threshold_bytes: usize,
+    ) -> Result<Self, WriteError> {
+        Self::create_with_options(path, session_id, threshold_bytes, None)
+    }
+
+    fn create_with_source_bytes(
+        path: impl AsRef<Path>,
+        session_id: &str,
+        source_bytes: u64,
+    ) -> Result<Self, WriteError> {
+        Self::create_with_options(
+            path,
+            session_id,
+            DEFAULT_BLOCK_THRESHOLD_BYTES,
+            Some(source_bytes),
+        )
+    }
+
+    fn create_with_options(
+        path: impl AsRef<Path>,
+        session_id: &str,
+        threshold_bytes: usize,
+        source_bytes: Option<u64>,
     ) -> Result<Self, WriteError> {
         let path = path.as_ref();
         if path.exists() {
@@ -278,7 +301,8 @@ impl SessionWriter {
             sse_type_ids: HashMap::new(),
             next_sse_type_id: 1,
             flushed_block_cache: FlushedBlockCache::new(),
-            source_bytes: 0,
+            source_bytes: source_bytes.unwrap_or(0),
+            estimate_source_bytes: source_bytes.is_none(),
             manifest_buffer: EntryBlockBuffer::new(threshold_bytes),
             sse_buffer: EntryBlockBuffer::new(threshold_bytes),
         })
@@ -291,8 +315,9 @@ impl SessionWriter {
         entry: &Entry,
         source_tier: SourceTier,
     ) -> Result<(), WriteError> {
-        self.source_bytes += estimate_entry_source_bytes(entry);
-
+        if self.estimate_source_bytes {
+            self.source_bytes += estimate_entry_source_bytes(entry);
+        }
         let started_at = entry.scalars.get("started_at").and_then(|v| v.as_i64());
         let ended_at = entry.scalars.get("ended_at").and_then(|v| v.as_i64());
         let model = entry
@@ -769,6 +794,32 @@ where
         entry_count += 1;
         // `entry` 在此处作用域结束时被 drop，其内部的 messages/stages
         // 等大字段不会累积到下一次循环——这是流式接口内存有界的关键。
+    }
+    let mut handle = writer.finish(path)?;
+    handle.stats.entry_count = entry_count;
+    Ok(handle)
+}
+
+/// 与 [`write_cold_unit`] 相同，但 `source_bytes` 使用调用方从源库直接
+/// 统计的压缩 blob 物理字节，`compression_ratio()` 因此表示冷单元相对
+/// 现有磁盘 payload 的压缩比；同时跳过对每个完整 payload 的额外
+/// canonical MsgPack pass。
+pub fn write_cold_unit_with_source_bytes<I>(
+    path: impl AsRef<Path>,
+    session_id: &str,
+    entries: I,
+    source_tier: SourceTier,
+    source_bytes: u64,
+) -> Result<ColdUnitHandle, WriteError>
+where
+    I: IntoIterator<Item = Entry>,
+{
+    let path = path.as_ref().to_path_buf();
+    let mut writer = SessionWriter::create_with_source_bytes(&path, session_id, source_bytes)?;
+    let mut entry_count = 0usize;
+    for entry in entries {
+        writer.write_entry(&entry, source_tier)?;
+        entry_count += 1;
     }
     let mut handle = writer.finish(path)?;
     handle.stats.entry_count = entry_count;
