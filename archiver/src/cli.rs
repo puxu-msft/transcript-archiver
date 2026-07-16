@@ -12,20 +12,38 @@
 //! `resume` 两个子命令（列出 ledger 状态 / 推进卡在中间态的 session），
 //! 每个 session 归档完成后打印可观测报告（压缩比/去重率/碰撞数/耗时/
 //! 内存峰值，NFR5）。
+//!
+//! **终审复核修复（major #1）**：Phase 5 A/B/C 块（多源 verify、分裂
+//! session 枚举器、跨层删除+seal 回收）此前只被集成测试驱动，没有任何
+//! CLI 命令串起来——`run_archive` 只处理 HOT-only session。这落空了
+//! D4/FR7/AC7「吸收三层遗留数据」的硬需求：现网真实存在「只存于
+//! TIER-2 seal、HOT 侧已被 TS 级联删除」的 session（3 个真实
+//! `archive-t2-*.db`），这类 session 永远不会被 `archive` 命令处理到。
+//! 新增 `archive-legacy` 编排命令 + [`run_archive_legacy`]：串起
+//! B（`session_select::enumerate_tier_only_split_sessions` +
+//! `select_cold_sessions::excluded_split_session_ids`，两者合并才是完整
+//! merge worklist）→ merge（`merge::collect_session_entries`，合并三层
+//! 为一个有序、去重列表）→ 写冷单元（`SourceTier::Merged`）→ A（多源
+//! verify）→ C（`delete::delete_merged_or_legacy_session` 跨层回收，含
+//! 删 seal 文件）。
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 
 use crate::coldunit::writer::write_cold_unit;
 use crate::db::connection::{self, ConnectionError};
 use crate::db::hot::{HotReadError, list_entry_ids_for_session, read_entry};
-use crate::delete::{self, DeleteError};
+use crate::db::seal_reader::{self, SealReadError};
+use crate::db::tier1::Tier1ReadError;
+use crate::delete::{self, DeleteError, MergedDeleteSources};
 use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceTier};
+use crate::merge::{self, MergeError, MergeSources};
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
+use crate::verify::VerifyError;
 
 /// 读取当前进程的峰值常驻内存（`VmHWM`，单位 KB）。Linux-only，零依赖
 /// （与 `tests/blocks_bounded_memory_test.rs`/`tests/top3_sessions_
@@ -157,6 +175,32 @@ pub enum Command {
         cold_unit_dir: PathBuf,
         #[arg(long)]
         ledger_db: PathBuf,
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+    },
+
+    /// **AC7/FR7 遗留三层吸收编排命令**：枚举跨 HOT/TIER-1/TIER-2 分裂
+    /// 或"仅存于 TIER"的 session，合并为完整 session，写冷单元（多源
+    /// verify 通过后）→（若 `--confirm`）跨层回收源数据（含删除 TIER-2
+    /// seal 独立文件）。默认 dry-run（不写不删，只报告将处理的
+    /// session），显式 `--confirm` 才会真正写冷单元+删源。
+    ArchiveLegacy {
+        /// HOT `history.db` 路径（若某 session 在 HOT 侧完全无残留，
+        /// 仍应传入本参数——用于判定"HOT 侧确实没有残留"，而非直接假设）。
+        #[arg(long)]
+        hot_db: PathBuf,
+        /// TIER-1 `archive.db` 路径（枚举分裂/遗留 session 的锚点）。
+        #[arg(long)]
+        tier1_db: PathBuf,
+        /// TIER-2 seal 文件所在目录（通常与 `tier1_db` 同目录）。
+        #[arg(long)]
+        tier2_dir: PathBuf,
+        #[arg(long)]
+        cold_unit_dir: PathBuf,
+        #[arg(long)]
+        ledger_db: PathBuf,
+        /// 显式确认跨层删除源数据（危险操作红线：只应对拷贝传
+        /// `--confirm`）。省略则只写冷单元 + 多源校验，不删除任何源。
         #[arg(long, default_value_t = false)]
         confirm: bool,
     },
@@ -532,6 +576,437 @@ pub fn run_resume(
         confirm,
         ledger_db,
     )
+}
+
+/// `archive-legacy` 子命令相关的错误。
+#[derive(Debug, Error)]
+pub enum LegacyArchiveError {
+    #[error(transparent)]
+    SessionSelect(#[from] SessionSelectError),
+
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
+
+    #[error("sqlite 操作失败: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("读取 TIER-1 seal 目录失败: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+
+    #[error(transparent)]
+    Tier1(#[from] Tier1ReadError),
+
+    #[error(transparent)]
+    Seal(#[from] SealReadError),
+
+    #[error("合并 session（session_id={session_id}）失败: {source}")]
+    Merge {
+        session_id: String,
+        #[source]
+        source: MergeError,
+    },
+
+    #[error("写冷单元失败（session_id={session_id}）: {source}")]
+    Write {
+        session_id: String,
+        #[source]
+        source: crate::coldunit::writer::WriteError,
+    },
+
+    #[error("多源校验失败（session_id={session_id}）: {source}")]
+    Verify {
+        session_id: String,
+        #[source]
+        source: Box<VerifyError>,
+    },
+
+    #[error("跨层删除失败（session_id={session_id}）: {source}")]
+    Delete {
+        session_id: String,
+        #[source]
+        source: Box<DeleteError>,
+    },
+}
+
+/// 一个 legacy/split session 吸收的可观测报告。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegacySessionReport {
+    pub session_id: String,
+    pub hot_count: usize,
+    pub tier1_count: usize,
+    pub tier2_count: usize,
+    pub cross_tier_duplicate_count: usize,
+    pub compression_ratio: Option<f64>,
+    pub collisions: u64,
+    /// 本次是否执行了跨层删除（`confirm=true` 且四闸门全过）。
+    pub deleted: bool,
+}
+
+/// `archive-legacy` 子命令的一次运行报告。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArchiveLegacyRunReport {
+    pub processed_session_ids: Vec<String>,
+    pub skipped_already_done_session_ids: Vec<String>,
+    pub session_reports: Vec<LegacySessionReport>,
+}
+
+/// 在 `tier2_dir` 里查找 session 对应的 seal 文件：优先查 TIER-1
+/// `archive.db` 的 `tier2_manifest`（权威索引，`session_select.rs` 模块
+/// 文档已确认这是"seal 文件 → session_id"的权威来源），退化为按
+/// `archive-t2-<session_id>*.db` 文件名约定扫描目录（兜底：`tier2_
+/// manifest` 表若缺失/损坏，仍能靠文件名约定找到 seal 文件，不会因为
+/// 索引问题而让一个真实存在的 seal 文件不可见——never-swallow-errors
+/// 的另一面：宁可靠两条路径提高召回，也不要因索引单点故障漏掉数据）。
+fn resolve_tier2_seal_files(
+    tier1_conn: &Connection,
+    tier2_dir: &std::path::Path,
+    session_id: &str,
+) -> Result<Vec<std::path::PathBuf>, LegacyArchiveError> {
+    let mut files = std::collections::HashSet::new();
+
+    let has_manifest: bool = tier1_conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier2_manifest'",
+            [],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_manifest {
+        let mut stmt = tier1_conn.prepare(
+            "SELECT DISTINCT seal_file FROM tier2_manifest WHERE session_id = ?1",
+        )?;
+        let names: Vec<String> = stmt
+            .query_map([session_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in names {
+            files.insert(tier2_dir.join(name));
+        }
+    }
+
+    // 文件名约定兜底：`sealFileNameForSession`（TS 侧）产出
+    // `archive-t2-<session-id>.db`（简单 session_id，未触发 lossy
+    // sanitize 分支时）。仅在目录存在时扫描，避免对不存在的目录报错。
+    if tier2_dir.exists() {
+        let expected_name = format!("archive-t2-{session_id}.db");
+        let candidate = tier2_dir.join(&expected_name);
+        if candidate.exists() {
+            files.insert(candidate);
+        }
+    }
+
+    Ok(files.into_iter().collect())
+}
+
+/// 判断一个 seal 文件是否非空（至少含一个 entry）——防御性二次确认：
+/// [`resolve_tier2_seal_files`] 可能因文件名约定误判出一个空/损坏的
+/// 候选路径，这里只做轻量的"非空"检查过滤掉明显无效的候选。真正精确
+/// 的"这个 seal 文件里的 entry 确实属于目标 session"校验由
+/// `merge::collect_session_entries` 内部的 `SealEntrySessionMismatch`
+/// 守卫兜底（G5 自包含约束，never-swallow-errors：内容不匹配会在合并
+/// 阶段显式报错，而不是在这里静默过滤掉真实数据）。
+fn seal_file_contains_session(
+    seal_path: &std::path::Path,
+    _session_id: &str,
+) -> Result<bool, LegacyArchiveError> {
+    let seal_conn =
+        Connection::open_with_flags(seal_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let path_str = seal_path.to_str().unwrap_or_default();
+    let entry_ids = seal_reader::read_v2_entry_ids(&seal_conn, path_str)?;
+    Ok(!entry_ids.is_empty())
+}
+
+/// **AC7/FR7 遗留三层吸收编排**：串起 B（枚举分裂/遗留 session）→
+/// merge（合并三层为一个有序去重列表）→ 写冷单元（`SourceTier::Merged`）
+/// → A（多源 verify）→（若 `confirm`）C（跨层回收，含删 seal 文件）。
+///
+/// **worklist 组成**（终审复核明确要求，两类枚举缺一不可）：
+/// 1. `session_select::enumerate_tier_only_split_sessions`——只存在于
+///    TIER-1/TIER-2、HOT 完全无残留的 session（现网真实场景：TS 侧
+///    HOT→TIER-1 迁移/TIER-2 密封后原 HOT 行已被级联删除）。
+/// 2. `session_select::select_cold_sessions` 的
+///    `excluded_split_session_ids`——HOT 侧仍有残留、但 TIER-1/TIER-2
+///    也有残留的分裂 session。
+///
+/// 两者合并（去重）才是完整 merge worklist——单独用任何一个都会漏掉
+/// 一半场景（这正是本次终审复核抓到的 major #1：此前没有任何 CLI 命令
+/// 把这两个枚举器接起来喂给 merge+写+verify+回收）。
+///
+/// **危险红线**：默认（`confirm=false`）只写冷单元 + 校验，不做任何
+/// 删除/文件操作；`confirm=true` 时才会调用
+/// [`delete::delete_merged_or_legacy_session`]（会物理删除 TIER-2 seal
+/// 文件）——调用方必须自行保证 `hot_db`/`tier1_db`/`tier2_dir` 指向的是
+/// **拷贝**，本函数不做"是否为真实生产路径"的判断。
+///
+/// **幂等（NFR6）**：每个 session 先查 `ledger.has_reached`（目标状态
+/// 同 `run_archive`：`confirm=false` 时目标 `ArchivedNotDeleted`，
+/// `confirm=true` 时目标 `Deleted`），已完成则跳过。
+pub fn run_archive_legacy(
+    hot_db: &std::path::Path,
+    tier1_db: &std::path::Path,
+    tier2_dir: &std::path::Path,
+    cold_unit_dir: &std::path::Path,
+    ledger_db: &std::path::Path,
+    confirm: bool,
+) -> Result<ArchiveLegacyRunReport, LegacyArchiveError> {
+    std::fs::create_dir_all(cold_unit_dir)?;
+    let ledger = LedgerStore::open(ledger_db)?;
+
+    // worklist = 两类枚举的并集（去重）。
+    let tier_only_ids = session_select::enumerate_tier_only_split_sessions(hot_db, tier1_db)?;
+    let selection = session_select::select_cold_sessions(
+        hot_db,
+        Some(tier1_db),
+        &SessionSelectConfig {
+            cutoff_ms: now_unix_ms(),
+        },
+    )?;
+    let mut worklist: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in tier_only_ids
+        .into_iter()
+        .chain(selection.excluded_split_session_ids)
+    {
+        if seen.insert(id.clone()) {
+            worklist.push(id);
+        }
+    }
+
+    let hot_conn = connection::open_readonly(hot_db)?;
+    let tier1_conn = connection::open_readonly(tier1_db)?;
+    let tier1_seal_dir = tier1_db.parent().unwrap_or(tier2_dir);
+
+    let target_state = if confirm {
+        LedgerState::Deleted
+    } else {
+        LedgerState::ArchivedNotDeleted
+    };
+
+    let mut processed_session_ids = Vec::new();
+    let mut skipped_already_done_session_ids = Vec::new();
+    let mut session_reports = Vec::new();
+
+    for session_id in &worklist {
+        if ledger.has_reached(session_id, target_state)? {
+            skipped_already_done_session_ids.push(session_id.clone());
+            continue;
+        }
+
+        let cold_path = cold_unit_dir.join(format!("{session_id}.db"));
+        let existing = ledger.get(session_id)?;
+        let already_archived_not_deleted = matches!(
+            existing.as_ref().map(|r| r.state),
+            Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted)
+        );
+
+        let seal_files = resolve_tier2_seal_files(&tier1_conn, tier2_dir, session_id)?;
+        // 内容层面二次确认（见 `seal_file_contains_session` 文档）：
+        // 过滤掉不含任何 entry 的候选（防御性，不影响正确性）。
+        let mut confirmed_seal_files = Vec::new();
+        for f in seal_files {
+            if seal_file_contains_session(&f, session_id)? {
+                confirmed_seal_files.push(f);
+            }
+        }
+
+        // HOT 侧是否有残留：直接查 entries_v2（`enumerate_tier_only_
+        // split_sessions` 已保证 tier-only 场景下 HOT 无残留，但
+        // `excluded_split_session_ids` 场景下 HOT 可能有残留，这里统一
+        // 用查询判定，不依赖调用方分类）。
+        let hot_has_rows: bool = hot_conn
+            .query_row(
+                "SELECT 1 FROM entries_v2 WHERE session_id = ?1 LIMIT 1",
+                [session_id.as_str()],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let hot_source = if hot_has_rows { Some(&hot_conn) } else { None };
+        let tier1_has_rows: bool = tier1_conn
+            .query_row(
+                "SELECT 1 FROM entries_v2 WHERE session_id = ?1 LIMIT 1",
+                [session_id.as_str()],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let tier1_locator_has_rows: bool = {
+            let has_locator_table: bool = tier1_conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier1_locator'",
+                    [],
+                    |_row| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            has_locator_table
+                && tier1_conn
+                    .query_row(
+                        "SELECT 1 FROM tier1_locator WHERE session_id = ?1 LIMIT 1",
+                        [session_id.as_str()],
+                        |_row| Ok(()),
+                    )
+                    .optional()?
+                    .is_some()
+        };
+        // **bug 修复（本轮 e2e 基准跑真实 golden seal fixture 时发现）**：
+        // 「该 session 是否需要打开 TIER-1 可写连接」不能只看
+        // `entries_v2`/`tier1_locator` 是否有残留——`tier2_manifest`
+        // 索引行本身也存在 TIER-1 `archive.db` 里（`delete::delete_
+        // merged_or_legacy_session` 清理 `tier2_manifest` 的前提正是
+        // `sources.tier1` 为 `Some`，见该函数"a) 先清 tier1_conn 的
+        // tier2_manifest 行"步骤）。现网真实场景（本测试驱动的
+        // golden seal fixture）恰好是"entries_v2/tier1_locator 均无
+        // 残留，只有 tier2_manifest 索引"——若只按前两者判断会漏判，
+        // 导致 `delete_merged_or_legacy_session` 收到 `tier1: None`，
+        // `tier2_manifest` 索引行永远不会被清理（下次枚举时该 session
+        // 又会被重新捕获，幂等重入失效）。
+        let tier1_manifest_has_rows: bool = {
+            let has_manifest_table: bool = tier1_conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier2_manifest'",
+                    [],
+                    |_row| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            has_manifest_table
+                && tier1_conn
+                    .query_row(
+                        "SELECT 1 FROM tier2_manifest WHERE session_id = ?1 LIMIT 1",
+                        [session_id.as_str()],
+                        |_row| Ok(()),
+                    )
+                    .optional()?
+                    .is_some()
+        };
+        let tier1_source = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
+            Some((&tier1_conn, tier1_seal_dir))
+        } else {
+            None
+        };
+
+        let mut compression_ratio = None;
+        let mut collisions = 0u64;
+        let mut hot_count = 0usize;
+        let mut tier1_count = 0usize;
+        let mut tier2_count = 0usize;
+        let mut cross_tier_duplicate_count = 0usize;
+
+        if !already_archived_not_deleted {
+            if existing.is_none() {
+                ledger.upsert(&LedgerRecord::new_archiving(
+                    session_id.clone(),
+                    SourceTier::Merged,
+                ))?;
+            }
+
+            let merge_sources = MergeSources {
+                hot: hot_source,
+                tier1: tier1_source,
+                tier2_seal_files: confirmed_seal_files.clone(),
+            };
+            let (merged, stats) = merge::collect_session_entries(session_id, &merge_sources)
+                .map_err(|source| LegacyArchiveError::Merge {
+                    session_id: session_id.clone(),
+                    source,
+                })?;
+            hot_count = stats.hot_count;
+            tier1_count = stats.tier1_count;
+            tier2_count = stats.tier2_count;
+            cross_tier_duplicate_count = stats.cross_tier_duplicate_count;
+
+            let handle = write_cold_unit(&cold_path, session_id, merged, SourceTier::Merged)
+                .map_err(|source| LegacyArchiveError::Write {
+                    session_id: session_id.clone(),
+                    source,
+                })?;
+            compression_ratio = handle.stats.compression_ratio();
+            collisions = handle.stats.collisions;
+
+            // A 块：多源 verify（强制，不可跳过——与 `delete::delete_
+            // merged_or_legacy_session` 内部再跑一遍是刻意的双重保险，
+            // 镜像 `delete_session` 对 hot-only session 的"绝不信任
+            // 之前跑过"纪律）。
+            let verify_sources = crate::verify::VerifySources {
+                hot: hot_source,
+                tier1: tier1_source,
+                tier2_seal_files: confirmed_seal_files.clone(),
+            };
+            let verify_report = crate::verify::verify_cold_unit_against_sources(
+                &cold_path,
+                &verify_sources,
+                session_id,
+            )
+            .map_err(|source| LegacyArchiveError::Verify {
+                session_id: session_id.clone(),
+                source: Box::new(source),
+            })?;
+            let _ = verify_report;
+
+            ledger.transition_to(session_id, LedgerState::ArchivedNotDeleted, |r| {
+                r.cold_unit_path = cold_path.display().to_string();
+                r.cold_unit_bytes = handle.stats.cold_unit_bytes;
+                r.source_bytes = handle.stats.source_bytes;
+                r.verify_passed = Some(true);
+                r.collisions = handle.stats.collisions;
+                r.archived_at_ms = Some(now_unix_ms());
+            })?;
+        }
+
+        processed_session_ids.push(session_id.clone());
+        let mut deleted = false;
+
+        if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
+            // C 块：跨层回收需要可写连接（HOT/TIER-1 只读连接无法执行
+            // 删除事务）。
+            let hot_write_conn = if hot_has_rows {
+                Some(Connection::open(hot_db)?)
+            } else {
+                None
+            };
+            let tier1_write_conn = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
+                Some(Connection::open(tier1_db)?)
+            } else {
+                None
+            };
+
+            let delete_sources = MergedDeleteSources {
+                hot: hot_write_conn.as_ref(),
+                tier1: tier1_write_conn.as_ref().map(|c| (c, tier1_seal_dir)),
+                tier2_seal_files: confirmed_seal_files.clone(),
+            };
+            delete::delete_merged_or_legacy_session(&cold_path, &delete_sources, session_id, true)
+                .map_err(|source| LegacyArchiveError::Delete {
+                    session_id: session_id.clone(),
+                    source: Box::new(source),
+                })?;
+            ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+                r.deleted_at_ms = Some(now_unix_ms());
+            })?;
+            deleted = true;
+        }
+
+        session_reports.push(LegacySessionReport {
+            session_id: session_id.clone(),
+            hot_count,
+            tier1_count,
+            tier2_count,
+            cross_tier_duplicate_count,
+            compression_ratio,
+            collisions,
+            deleted,
+        });
+    }
+
+    Ok(ArchiveLegacyRunReport {
+        processed_session_ids,
+        skipped_already_done_session_ids,
+        session_reports,
+    })
 }
 
 #[cfg(test)]

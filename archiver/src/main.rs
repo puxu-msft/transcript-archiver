@@ -1,7 +1,8 @@
 //! CLI 入口，薄封装：解析参数、分派子命令、把内部错误转成友好的进程退出。
 
 use archiver::cli::{
-    Cli, Command, run_archive, run_dry_run, run_ledger_status, run_resume, run_status,
+    Cli, Command, run_archive, run_archive_legacy, run_dry_run, run_ledger_status, run_resume,
+    run_status,
 };
 use clap::Parser;
 
@@ -106,6 +107,46 @@ fn main() -> anyhow::Result<()> {
                 report.skipped_already_done_session_ids.len(),
                 report.deleted_session_ids.len()
             );
+        }
+        Command::ArchiveLegacy {
+            hot_db,
+            tier1_db,
+            tier2_dir,
+            cold_unit_dir,
+            ledger_db,
+            confirm,
+        } => {
+            let report = run_archive_legacy(
+                &hot_db,
+                &tier1_db,
+                &tier2_dir,
+                &cold_unit_dir,
+                &ledger_db,
+                confirm,
+            )?;
+            println!(
+                "archive-legacy: 处理 {} 个遗留/分裂 session（{} 个因幂等重入被跳过）",
+                report.processed_session_ids.len(),
+                report.skipped_already_done_session_ids.len()
+            );
+            for r in &report.session_reports {
+                println!(
+                    "  session={} hot={} tier1={} tier2={} 跨层重复={} 压缩比={} 碰撞数={} 已删源={}",
+                    r.session_id,
+                    r.hot_count,
+                    r.tier1_count,
+                    r.tier2_count,
+                    r.cross_tier_duplicate_count,
+                    r.compression_ratio
+                        .map(|c| format!("{c:.2}x"))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                    r.collisions,
+                    r.deleted,
+                );
+            }
+            if !confirm {
+                println!("（未传 --confirm，仅写冷单元 + 多源校验，未删除任何源数据/seal 文件）");
+            }
         }
     }
 
