@@ -358,9 +358,44 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 **AC5 端到端基准（本 Phase 实测发现并修复一个真实 bug）**：`tests/ac5_e2e_benchmark.rs`（`#[ignore]`，`cargo test --release --test ac5_e2e_benchmark -- --ignored --nocapture` 手动跑）对真实 top-3 session（`1a1428a4`/`e6ffc6de`/`aca9db5c`，17.5GB 真实 `history.db` 只读抽取子集到 tempdir 私有拷贝，全程不碰真实文件，已用 `sqlite3` 核对抽取前后真实库字节数/行数一致）跑完整流水线（select→写→强制verify→确认删除→ledger）。**首次运行发现**：`cli::run_archive` 原实现先把整个 session 的 `Entry` collect 进 `Vec` 再传给 `write_cold_unit`（其签名本是 `IntoIterator` 流式消费接口，Phase 2 冻结），导致 1445-entry 高度重叠会话把 VmHWM 顶到 9.4GB（超出 AC5 4GB 上限约 2 倍）——孤立路径基准（`top3_sessions_benchmark.rs`）测的是 `write_cold_unit` 本身，测不出这个"调用方提前物化"的集成层 bug，印证了 §9 表格"只信孤立路径数字会漏掉集成开销回归"的预判。**修复**：改用惰性 `Iterator`（`ids.into_iter().map(read_entry)`）。**修复后实测**：总耗时 540.8s（3 session 合计，预算 3×5min=900s）；单 session 耗时 40.3s~67.3s（均远低于 5min）；VmHWM 增量 359.2MB（远低于 4GB，第二/三 session 复用同进程增量为 0）；压缩比 117.65×/185.41×/231.05×；碰撞数全部 0；三个 session 均正确到达 `Deleted` 状态。AC5 达标。
 
-**AC 达标情况汇总**（对照 spec §8）：AC1（语义等价，Phase 2）、AC2（压缩比≥20×，Phase 2）、AC3（dry-run/VACUUM，Phase 3）、AC4（四闸门+ledger可从中断点重入，Phase 3+5）、AC5（端到端≤5min/≤4GB，本 Phase 实测达标）、AC7（遗留吸收+跨层合并+吸收后回收，Phase 4+5）均已达标。**AC6（完整性校验命令）未在本 Phase 落地**：spec/§9 表格设想的 `archiver verify-integrity <cold-unit>` CLI 子命令未实现——kick-off 明确的 Phase 5 范围是 A-E 五块 + 2 minor + clippy，未把这条 CLI 收尾列入五块清单（原 TDD 步骤 8 只提到 `status`/`resume`），`object_index`/sha256 的底层校验能力已在 Phase 2 具备，`verify_gate_test.rs` 也已验证「篡改冷单元→校验失败」的核心机制，但缺一个独立可调用的 CLI 命令入口——记录为已知缺口，供后续补齐（非阻塞，因为底层机制已被验证，只差一层 CLI 包装）。
+**AC 达标情况汇总（终审复核修复前的初版评估，已被下方「终审复核修复」章节更新覆盖）**：AC1（语义等价，Phase 2）、AC2（压缩比≥20×，Phase 2）、AC3（dry-run/VACUUM，Phase 3）、AC4（四闸门+ledger可从中断点重入，Phase 3+5）、AC5（端到端≤5min/≤4GB，本 Phase 实测达标）均已达标。AC7 当时的评估**有误**（见下）；AC6 当时确实未落地（见下）。
 
 ---
+
+## 8.1 终审复核修复（2026-07-16，三项）
+
+项目终审复核发现 2 个 major（非数据丢失，但阻止「宣布完成」）+ 用户批准补 AC6，三项均已完成：
+
+**major #1 —— 接通 AC7 端到端**：终审发现遗留吸收全套（B 枚举器 `enumerate_tier_only_split_sessions`/`merge::collect_session_entries`/A 多源 verify `verify_cold_unit_against_sources`/C 跨层删除 `delete_merged_or_legacy_session`）**只被集成测试驱动，没有任何 CLI 命令串起来**——`run_archive` 只处理 HOT-only session。这意味着现网真实存在的 3 个「只存于 TIER-2 seal、HOT 已删」的 session 根本不会被吸收，落空了 D4/FR7/AC7「吸收三层遗留数据」的硬需求。
+
+**修复**：新增 `cli::run_archive_legacy` + CLI 子命令 `archive-legacy`，串起完整流水线：worklist = `enumerate_tier_only_split_sessions`（只存于 TIER 的 session）∪ `select_cold_sessions::excluded_split_session_ids`（HOT 也有残留的分裂 session）两类枚举去重合并 → `merge::collect_session_entries` 合并三层 → `write_cold_unit(SourceTier::Merged)` → `verify::verify_cold_unit_against_sources` 多源强制校验 →（若 `--confirm`）`delete::delete_merged_or_legacy_session` 跨层回收（含删 seal 文件）。危险红线：默认 dry-run，仅 `--confirm` 才删源；幂等重入复用 `ledger.has_reached`。
+
+修复过程中发现并修复一处真实 bug：判断「是否需要打开 TIER-1 可写连接」原来只看 `entries_v2`/`tier1_locator` 是否有残留，漏了 `tier2_manifest` 索引本身也存在 TIER-1 `archive.db` 里的场景（现网真实案例：`entries_v2`/`tier1_locator` 均无残留，只有 `tier2_manifest` 索引）——已补 `tier1_manifest_has_rows` 判据修复。
+
+**验证**：`tests/archive_legacy_e2e_test.rs` 用 `tests/golden/` 里**真实**的 TIER-2 seal 文件（`archive-t2-16e7d83e-...db`，14 个真实 entry，现网真实密封数据）驱动端到端测试——dry-run 写冷单元不动源、`--confirm` 跨层回收（seal 文件被删 + `tier2_manifest` 清理 + 冷单元完好）、resume 幂等跳过已完成 session。全程只操作 tempdir 里的拷贝，测试断言 `tests/golden` 原始文件 sha256 前后不变（已交叉核实）。
+
+**major #2 —— 删源幂等窗口**：HOT 删除路径 `delete_session` 的 `COMMIT`（源已删）后、调用方把 `ledger` 转移到 `Deleted` 前存在真实的中断窗口——若进程在此时被杀，resume 重跑会因为源已空而报强制校验失败，导致整批 resume 卡死在该 session 上（非数据丢失，冷单元完好、源也确实删干净了，只是流程卡住需要人工干预）。`delete_merged_or_legacy_session` 的跨层删除同理：HOT/TIER-1 各自独立事务、seal 文件独立于数据库行，某一层已删完但其它层未删时被杀，resume 只为"仍有残留"的层构造 `sources`，严格 verify 会因为"冷单元里原属于已删层的 entry 现在哪个 source 都找不到"而报错。
+
+**修复**：(a) `delete_session` 强制校验前新增幂等短路——若「源已完全没有残留行」+「冷单元仍可重新打开且非空」，直接判定为「已完成，本次调用无需重复删除」，返回全零 `DeleteReport`；仍要求冷单元本身可用，防止「源空了就无条件放行」掩盖冷单元丢失这个更严重的问题。(b) 新增 `verify::verify_cold_unit_against_sources_allow_partial`，`delete_merged_or_legacy_session` 改用它——只验证"仍可从当前 `sources` 追溯到的 entry"，跳过已经在之前一次成功调用里验证+删除过的部分，同时仍严格要求当前 `sources` 能追溯到的每一个 entry 必须存在且 canonical 相等（不是绕开校验，只是承认这部分校验已经做过了）。第四闸门 `assert_cold_unit_durable` 的比对基准同步从"本次校验覆盖的子集数量"改为"冷单元自身 `manifest_entry` 总行数"，避免部分重入场景下的假失败。
+
+**验证**：`tests/delete_idempotency_window_test.rs` 覆盖：`delete_session` 源已空时幂等成功（不重复删除）；冷单元缺失时即使源也为空仍报错（防止掩盖冷单元丢失）；跨层删除在"HOT 层已删完、TIER-1/seal 层待删"的部分重入场景下能安全推进剩余层；部分重入场景下仍严格校验"当前 sources 能追溯到"的内容（篡改测试验证不会被宽松校验放过）。
+
+**AC6 补齐（用户已批准）**：新增 `verify::verify_cold_unit_integrity` + CLI 子命令 `verify-integrity`——独立于「与源比对」，只检查冷单元自身的结构完整性（`object_index` 逐条 sha256 校验 + `object_block`/`manifest_block`/`sse_block` 各分块能否解压），不需要任何源连接，可在源已删除之后单独对归档产物运行。sha256 内容寻址天然提供「切片被篡改就必然导致 hash 不匹配」的完整性校验能力（复用 `dedup::hasher::content_hash`）。`tests/verify_integrity_test.rs` 覆盖：正常冷单元通过；人为损坏 `object_block` 报 `ObjectBlockDecompress`；篡改 `object_index.hash` 报 `ObjectHashMismatch`（AC6 核心断言）；`length` 越界报 `ObjectSliceOutOfRange`；CLI 子命令端到端验证。
+
+**三项完成后的 cargo test/clippy 结果**：`cargo test` 全绿（102 个 lib 测试 + 全部 integration 测试非 `#[ignore]` 项，含新增的 `archive_legacy_e2e_test`/`delete_idempotency_window_test`/`verify_integrity_test` 三个文件）；`cargo clippy --all-targets` 零 warning。
+
+**AC1-AC7 最终达标情况（诚实评估）**：
+- **AC1**（语义等价）：达标，Phase 2 落地，`coldunit_roundtrip_test.rs` 全字段独立地面真值对比验证。
+- **AC2**（压缩比≥20×）：达标，Phase 2 落地，聚合压缩比 26.85×。
+- **AC3**（dry-run/VACUUM）：达标，Phase 3 落地。
+- **AC4**（四闸门+ledger可从中断点重入）：达标——Phase 3 落地四闸门，Phase 5 E 块落地 ledger 持久化，本轮 major #2 修复补齐了"删源提交与 ledger 推进之间的中断窗口"这个此前未覆盖的具体重入场景，`delete_idempotency_window_test.rs` 端到端验证。
+- **AC5**（端到端≤5min/≤4GB）：达标，`ac5_e2e_benchmark.rs` 真实数据实测（540.8s/359.2MB，三 session 合计）。
+- **AC6**（完整性校验命令）：达标（本轮补齐），`verify-integrity` CLI + `verify_integrity_test.rs` 验证「损坏一个 block→报错」。
+- **AC7**（遗留吸收+跨层合并+吸收后回收）：**达标（本轮修复前实际不达标，只是集成测试层面看似覆盖，真正的 CLI 端到端入口此前缺失）**——`archive-legacy` 命令 + `archive_legacy_e2e_test.rs` 用真实 golden seal 文件验证了从枚举到回收的完整链路，这是本次终审复核最重要的发现：**AC 达标不能只看"底层机制是否被集成测试覆盖"，必须确认存在真实可调用的端到端入口**。
+
+---
+
+
 
 **以下为原始计划内容（保留供参照）**
 
