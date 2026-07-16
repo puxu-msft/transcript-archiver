@@ -527,7 +527,7 @@ pub fn run_archive(
         if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
             // 删除四闸门要求一个**可写**连接；只读连接（`read_conn`）
             // 无法执行删除事务，需单独打开一个可写连接。
-            let write_conn = Connection::open(hot_db)?;
+            let write_conn = connection::open_readwrite_busy(hot_db)?;
             delete::delete_session(&write_conn, &cold_path, session_id, true).map_err(
                 |source| PipelineError::Delete {
                     session_id: session_id.clone(),
@@ -979,12 +979,12 @@ pub fn run_archive_legacy(
             // C 块：跨层回收需要可写连接（HOT/TIER-1 只读连接无法执行
             // 删除事务）。
             let hot_write_conn = if hot_has_rows {
-                Some(Connection::open(hot_db)?)
+                Some(connection::open_readwrite_busy(hot_db)?)
             } else {
                 None
             };
             let tier1_write_conn = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
-                Some(Connection::open(tier1_db)?)
+                Some(connection::open_readwrite_busy(tier1_db)?)
             } else {
                 None
             };

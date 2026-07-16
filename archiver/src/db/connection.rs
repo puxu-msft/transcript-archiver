@@ -87,6 +87,27 @@ pub fn open_readonly(path: impl AsRef<Path>) -> Result<Connection, ConnectionErr
     Ok(conn)
 }
 
+/// 打开一个**可写**连接,并设置 `busy_timeout`,用于删源/GC/回收等写事务。
+///
+/// R1（在线并发,spec §R1/NFR7）：真实 `history.db` 可能被 copilot-api 服务以
+/// WAL 模式并发写入。删源事务需要写锁,若不等待会立即 `SQLITE_BUSY`
+/// (`database is locked`) 失败。设一个较长的 `busy_timeout`,让写事务在
+/// live 服务两次写入之间的间隙里重试拿锁,而非立即放弃。默认 60s。
+pub fn open_readwrite_busy(path: impl AsRef<Path>) -> Result<Connection, ConnectionError> {
+    let path = path.as_ref();
+    let path_str = path.display().to_string();
+    let conn = Connection::open(path).map_err(|source| ConnectionError::OpenFailed {
+        path: path_str.clone(),
+        source,
+    })?;
+    conn.busy_timeout(std::time::Duration::from_secs(60))
+        .map_err(|source| ConnectionError::PragmaFailed {
+            path: path_str,
+            source,
+        })?;
+    Ok(conn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
