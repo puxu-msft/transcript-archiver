@@ -25,7 +25,6 @@ use crate::db::connection::{self, ConnectionError};
 use crate::db::hot::{HotReadError, list_entry_ids_for_session, read_entry};
 use crate::delete::{self, DeleteError};
 use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceTier};
-use crate::model::Entry;
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
 
 /// 读取当前进程的峰值常驻内存（`VmHWM`，单位 KB）。Linux-only，零依赖
@@ -405,17 +404,28 @@ pub fn run_archive(
             // `list_entry_ids_for_session`（`WHERE session_id = ?`，命中索引
             // `idx_entries_v2_session`），复杂度降为 O(sessions × 本 session
             // entry 数)。
-            let entries: Vec<Entry> = {
-                let ids = list_entry_ids_for_session(&read_conn, session_id)?;
-                let mut collected = Vec::with_capacity(ids.len());
-                for id in ids {
-                    collected.push(read_entry(&read_conn, &id)?);
-                }
-                collected
-            };
-            let entry_count = entries.len();
+            // **NFR2 内存有界（AC5 端到端基准发现的真实 bug，本次修复）**：
+            // 原实现先把整个 session 的 `Entry` 一次性 `collect` 进
+            // `Vec` 再传给 `write_cold_unit`——`write_cold_unit` 本身的
+            // 签名是 `I: IntoIterator<Item = Entry>`（流式消费，Phase 2
+            // 出口冻结接口），但如果调用方先把全部 entry 物化成 `Vec`
+            // 再传入，等于把"流式"的好处在调用方这一层就丢光了。真实
+            // 1445-entry 高度重叠会话（`top3_sessions_benchmark.rs` 单独
+            // 测孤立路径时内存增量仅 ~278MB）在这条"先 collect 再传入"
+            // 的集成路径上把 VmHWM 顶到 8GB+（AC5 端到端基准
+            // `ac5_e2e_benchmark.rs` 实测发现，超出 4GB 上限约 2 倍）——
+            // 这正是 plan.md §9 强调"只信孤立路径数字会漏掉集成开销
+            // 回归"的活例子。修复：改用惰性 `Iterator`（`ids.into_iter()
+            // .map(...)`），任意时刻只有"当前正在读取/处理的一个
+            // entry"常驻内存，不再让调用方这一层重新引入 O(N) 物化。
+            let ids = list_entry_ids_for_session(&read_conn, session_id)?;
+            let entry_count = ids.len();
+            let entries_iter = ids.into_iter().map(|id| {
+                read_entry(&read_conn, &id)
+                    .unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
+            });
 
-            let handle = write_cold_unit(&cold_path, session_id, entries, SourceTier::Hot)
+            let handle = write_cold_unit(&cold_path, session_id, entries_iter, SourceTier::Hot)
                 .map_err(|source| PipelineError::Write {
                     session_id: session_id.clone(),
                     source,
