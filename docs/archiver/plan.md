@@ -288,6 +288,25 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 ## 7. Phase 4 — 遗留三层吸收
 
+**状态：已完成**（2026-07-16）。cargo test 全绿（`archiver` lib 86 个单测 + 全部 integration 测试文件的非 ignore 用例；两个真实大 seal 文件的重型结构校验按 Phase 2 同款惯例标 `#[ignore]`，release 模式手动跑通验证）。
+
+`src/db/seal_reader.rs` 实现 v1（`sealed_chunk`，人工合成 fixture 覆盖，现网无真实实例）+ v2 两套独立解码路径（v2 又细分两个真实子变体：`archive-t2-*.db` 的「独立 idx 列 + NDJSON 流」与 `archive-0001..0007.db` 的「idx/vals 内嵌单个 JSON 对象」——Phase 0 假设的"v1 遗留格式真实实例"经 Phase 4 复核，实测其表结构与 v2 完全相同，只是 `sealed_column` 缺少独立 `idx` 列，属于 v2 家族的历史子变体，不是教科书 v1；真正的 `sealed_chunk` 格式现网确无样本）；单 entry 读取路径（`stream_ndjson_line_at`）用 `zstd::stream::Decoder` 增量读取 + `memchr` 批量扫描换行符，找到目标行即提前 break，不缓冲整列——相对上游 `zstdDecompressSync` 整列一次性解压是真正的流式改进；批量读取整个 session（`read_all_v2_entries_json`，供 `read_all_sealed_entries`/`merge.rs` 用）改用"每列只解压一次、按行分发给全部 entry"的策略（若循环调用单 entry 读取会导致 O(entries×columns) 重复解压，真实 1381-entry session 上实测会直接卡死）。
+
+`src/db/tier1.rs` 实现 TIER-1 直读分支（复用 `db::hot::read_entry`，两条路径通过集成测试断言产生完全一致结果）+ `tier1_locator` 命中分支（转发到 `seal_reader`，读 `archive-t1-<session>.db`）。
+
+`src/merge.rs` 实现跨 HOT/TIER-1/TIER-2 分裂 session 合并：`collect_session_entries` 收集三层全部 entry、按 `entry_id` 去重（含跨层内容冲突显式报错，而非静默覆盖）、按 `started_at` 排序（需同时兼容 HOT/TIER-1 的 snake_case 与 seal 的 camelCase 字段名——已被集成测试捕获过一次遗漏）。**核心不变量**"合并发生在去重之前"由专门的 A/B 量化对照测试验证（`session_merge_test.rs`：跨层共享内容合并场景 vs 跨层不共享内容场景，比较 `unique_object_count`，前者应严格更小）。
+
+**真实数据发现（Phase 4 实测，供后续维护参考）**：
+1. 现网 3 个真实 `archive-t2-*.db` 对应的 session 在 HOT/TIER-1 侧均已被 TS 级联删除（tier2-seal.ts 的正常语义），v2 golden 测试确认无法做"seal vs HOT/TIER-1"强 canonical 比对，按 spec R5 记录的预期退化为结构完整性+类型正确性+无 panic+人工抽查已知字段值的弱校验。
+2. 真实 seal 列的压缩/解压比可以极端悬殊：`attempts` 列压缩后仅 8.75MB，解压后达 2.9GB（LDM windowLog=24 高度折叠）——最初按"压缩后文件≤21MB"估算的 1GB 解压上限误伤了合法真实数据，已修正为 8GB（在实测最坏值基础上留安全余量）；这类大文件的完整结构测试按 Phase 2 同款惯例标记 `#[ignore]`（release 模式下数十秒可跑完，已验证），避免拖慢常规 `cargo test` 反馈循环。
+3. 现网 `archive.db` 的 `tier1_locator` 表存在但 0 行（尚未触发过 `tier1-compact.ts`），`tier1_locator_branch_test.rs` 用人工合成 fixture 覆盖该分支。
+
+**与 Phase 3 的集成点（本 worktree 未包含 Phase 3 代码）**：`merge.rs` 模块文档详细记录了"吸收后回收"的设想集成方式——合并产出的冷单元（`source_tier=Merged`）走 Phase 3 同一套四闸门删源，**唯一**需要新增（而非复用）的是"删除已吸收的 `archive-t2-*.db` 文件 + 清理对应 `tier2_manifest` 行"这一步（Phase 3 现有行级 SQL 删除机制覆盖不到独立文件），已在 `merge_post_absorption_reclaim_placeholder_test.rs` 里验证了 Phase 4 侧已具备的前置条件（`MergeStats` 携带跨层分布信息、冷单元 `manifest_entry.source_tier` 持久化为 `"merged"`，供 Phase 3/5 识别）。
+
+---
+
+**以下为原始计划内容（保留供参照）**
+
 **目标**：落地 FR7——读 TIER-1 `archive.db`（含 `tier1_locator` 分支到 `archive-t1-*.db` 列式 seal）+ TIER-2 `archive-t2-*.db`（`sealed_column`/`sealed_meta` v1/v2）+ 跨 HOT/TIER-1 分裂 session 合并，统一进 Phase 2 的去重管线重归档。
 
 **涉及文件**：`src/db/tier1.rs`、`src/db/seal_reader.rs`、`src/merge.rs`。
