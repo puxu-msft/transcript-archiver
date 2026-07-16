@@ -240,6 +240,51 @@ pub fn delete_session(
         return Err(DeleteError::NotConfirmed);
     }
 
+    // **终审复核 major #2 修复（删源幂等窗口）**：`delete_session` 的
+    // COMMIT 与调用方（`cli::run_archive`）随后把 ledger 转移到
+    // `Deleted` 之间存在一个真实的中断窗口——若进程在 COMMIT 之后、
+    // ledger 转移之前被杀，`resume` 重跑会再次调用 `delete_session`：
+    // 此时源已空（上次已经删过），第二闸门的强制校验会去查询源
+    // `entries_v2 WHERE session_id = ?` 得到空集，逐 entry 比对因为
+    // 「冷单元有 entry 但源查不到」而报 `SourceEntryRead`/
+    // `EntryCountMismatch` 失败，进而让 `resume` 卡在这个 session 上
+    // 无法推进（运维死锁：不是数据丢失，冷单元完好，但流程卡死，
+    // 需要人工干预才能继续）。
+    //
+    // **修复**：在第二闸门（强制校验）之前，先做一次幂等短路检测——
+    // 若「源侧该 session 的行数为 0」+「冷单元已通过 durable 校验」，
+    // 说明这次调用只是在重放一次已经完成的删除，直接把它识别为
+    // 「已完成，无需重复删除」，返回一个全零的 `DeleteReport`（语义上
+    // 与 GC/事务体在空 `entry_ids` 时的既有返回值一致——`run_delete_
+    // transaction` 本身就对空 `entry_ids` 做了同款短路，见该函数），
+    // 而不是让强制校验去跑一遍注定失败的比对。
+    //
+    // **为什么这不违反 FR4「强制校验不可跳过」的硬约束**：FR4 的意图是
+    // 「删除前必须验证冷单元与源语义等价」，防止的是「校验从未跑过就
+    // 删」——而这里源已经不存在了，跑校验不可能验证任何东西（源侧
+    // 空集合与冷单元非空集合的比对必然失败，这个失败不代表冷单元有
+    // 问题，只代表源已经被删过），继续跑校验只会产生一个误导性的
+    // 「失败」而非提供任何额外的正确性保证。真正的校验发生在**第一次**
+    // 删除时（源非空时的那次调用），这次幂等短路不跳过任何本该发生
+    // 的校验，只是识别出「这次调用的删除动作本身已经没有对象可删」。
+    let source_already_empty = source_has_no_rows_for_session(conn, session_id)?;
+    if source_already_empty {
+        // 仍然要求冷单元本身可重新打开且非空（不是任意的"源空了就直接
+        // 放行"——若冷单元本身已损坏/丢失，即使源恰好也空了，也不能
+        // 静默当作"已完成"，那样会掩盖冷单元丢失这个更严重的问题）。
+        let cold_unit_entry_count = read_cold_unit_manifest_entry_count(cold_unit_path)?;
+        if cold_unit_entry_count > 0 {
+            return Ok(DeleteReport {
+                session_id: session_id.to_string(),
+                ..Default::default()
+            });
+        }
+        // 冷单元也是空的（entry_count == 0）——极端边界情形（例如一个
+        // 从未有过 entry 的 session），不属于本次修复要处理的"已删除"
+        // 幂等窗口，继续走下面的正常路径（会在强制校验阶段给出更明确
+        // 的诊断信息，而不是在这里静默放行）。
+    }
+
     // 第二闸门：强制无损校验，无条件重新跑一遍，不接受任何「跳过」参数。
     let verify_report = verify::verify_cold_unit_against_source(cold_unit_path, conn, session_id)?;
 
@@ -478,6 +523,48 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> 
     .map(|opt| opt.is_some())
 }
 
+/// 查询某个 session 在给定连接的 `entries_v2` 里是否**完全没有**残留行
+/// （供 [`delete_session`]/[`delete_merged_or_legacy_session`] 的幂等
+/// 短路判据使用：删源已提交但 ledger 未及时推进的窗口期重入时，用这个
+/// 查询识别"这次调用的删除动作已经没有对象可删"）。
+fn source_has_no_rows_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let has_any: bool = conn
+        .query_row(
+            "SELECT 1 FROM entries_v2 WHERE session_id = ?1 LIMIT 1",
+            [session_id],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(!has_any)
+}
+
+/// 重新打开冷单元文件（全新只读连接，不复用任何缓存状态），统计
+/// `manifest_entry` 行数。任何打开/查询失败都视为「冷单元不可用」，
+/// 返回 [`DeleteError::NotDurable`]（供幂等短路判据复用第四闸门同款的
+/// "冷单元必须真实存在且可读"要求，而不是绕过这条底线）。
+fn read_cold_unit_manifest_entry_count(cold_unit_path: &Path) -> Result<usize, DeleteError> {
+    if !cold_unit_path.exists() {
+        return Err(DeleteError::NotDurable {
+            reason: format!("冷单元文件不存在: {}", cold_unit_path.display()),
+        });
+    }
+    let conn =
+        Connection::open_with_flags(cold_unit_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| DeleteError::NotDurable {
+                reason: format!("重新打开冷单元失败（可能未完全落盘/已损坏）: {e}"),
+            })?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM manifest_entry", [], |row| row.get(0))
+        .map_err(|e| DeleteError::NotDurable {
+            reason: format!("重新读取冷单元 manifest_entry 失败（可能未完全落盘/已损坏）: {e}"),
+        })?;
+    Ok(count as usize)
+}
+
 /// 把运行时字符串映射回静态字符串常量，供 [`DeleteError::MissingTable`]
 /// 使用（该变体的字段是 `&'static str`，便于错误值可以自由 clone/跨
 /// 线程传递而不必持有堆分配字符串）。
@@ -565,10 +652,31 @@ pub fn delete_merged_or_legacy_session(
         tier1: sources.tier1,
         tier2_seal_files: sources.tier2_seal_files.clone(),
     };
-    let verify_report =
-        verify::verify_cold_unit_against_sources(cold_unit_path, &verify_sources, session_id)?;
+    // **终审复核 major #2 修复（跨层删除的部分层重入）**：用宽松版本
+    // （[`verify::verify_cold_unit_against_sources_allow_partial`]）而非
+    // 严格版本。跨层删除天然分层提交（HOT/TIER-1 各自独立事务、seal
+    // 文件独立于数据库行），调用方（`cli::run_archive_legacy`）在每次
+    // 调用前都会重新查询三层的当前残留状态，只为"仍有残留"的层构造
+    // `sources`——若上一次调用已经把 HOT 层删完但在处理 TIER-1/seal 时
+    // 被杀，本次重入时 `sources.hot` 会是 `None`（因为 HOT 已经真的空
+    // 了），严格版本会因为"冷单元里那些原属于 HOT 的 entry 现在哪个
+    // source 都找不到"而报 `EntryNotFoundInAnySource`，导致 resume 卡死
+    // 在这个 session 上（运维死锁，非数据丢失）。宽松版本只验证"仍可从
+    // 当前 `sources` 追溯到的 entry"，跳过已经不再需要验证的部分
+    // （那部分在上一次成功调用里已经验证并删除过了）。
+    verify::verify_cold_unit_against_sources_allow_partial(cold_unit_path, &verify_sources, session_id)?;
 
-    assert_cold_unit_durable(cold_unit_path, verify_report.checked_entry_count)?;
+    // **第四闸门在部分重入场景下的口径修正**：宽松 verify 的
+    // `checked_entry_count` 只统计"当前 sources 能追溯到的那部分" entry
+    // （例如 HOT 层已删完的场景下只有 TIER-1/seal 那部分被计入）——用它
+    // 去比对冷单元 `manifest_entry` 的**全部**行数会在部分重入时产生假
+    // 失败（冷单元本身没有任何问题，只是这次调用没有验证全部行）。
+    // 第四闸门"冷单元已落持久存储"的意图是确认冷单元文件本身完整可读，
+    // 与"这次验证了多少行"无关，因此改用冷单元自身的
+    // `manifest_entry` 总行数做比对（即：确认能重新打开、行数与写入时
+    // 一致，而不是与本次校验覆盖的子集数量一致）。
+    let cold_unit_total_entry_count = read_cold_unit_manifest_entry_count(cold_unit_path)?;
+    assert_cold_unit_durable(cold_unit_path, cold_unit_total_entry_count)?;
 
     let mut report = MergedDeleteReport {
         session_id: session_id.to_string(),

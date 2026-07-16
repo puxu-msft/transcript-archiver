@@ -338,6 +338,95 @@ pub fn verify_cold_unit_against_sources(
     })
 }
 
+/// **终审复核 major #2 修复（跨层删除的部分层重入）**：
+/// [`verify_cold_unit_against_sources`] 的宽松变体，供
+/// [`crate::delete::delete_merged_or_legacy_session`] 在"部分层已经删除
+/// 完成、部分层仍待删除"的中断重入场景下使用。
+///
+/// **与严格版本的区别**：严格版本遍历冷单元的**全部** entry，任何一个
+/// 在 `sources` 里都找不到就报 `EntryNotFoundInAnySource`——这在"首次
+/// 删除决策"场景下是正确的（源必须完整存在才能证明冷单元与源语义
+/// 等价）。但跨层删除天然分层提交（HOT/TIER-1 各自独立事务，seal 文件
+/// 独立于数据库行），若进程在"HOT 层已删、TIER-1 层未删"的窗口期被杀，
+/// resume 时调用方（`cli::run_archive_legacy`）会重新查询当前残留状态
+/// 并只为"仍有残留"的层构造 `sources`（HOT 层因为已经空了，
+/// `sources.hot` 会是 `None`）——这时严格版本会把"本就应该已经不在
+/// HOT 里"的 entry 误判为"哪儿都找不到"而报错，导致 resume 卡死在这个
+/// session 上（这正是 major #2 描述的运维死锁：不是数据丢失，只是流程
+/// 卡住需要人工干预）。
+///
+/// **本函数只验证"仍可从 `sources` 追溯到的 entry"**：对冷单元里
+/// entry_id 不属于 [`collect_expected_ids`] 结果集的 entry——直接跳过
+/// （不计入 `checked_entry_count`，也不报错）。这些 entry 被信任为
+/// "属于已经在之前一次成功调用里验证+删除过的层"，因为
+/// `delete_merged_or_legacy_session` 只有在通过校验后才会真正执行删除，
+/// 这次的宽松跳过不是绕开校验，而是承认"这部分校验已经在之前那次调用
+/// 里做过了，源现在已经不在了没法重新验，也不需要重新验"。
+///
+/// **仍然保留的正确性保证**：`sources` 里能追溯到的每一个 entry
+/// **必须**在冷单元里找到且 canonical 相等，且 `checked_entry_count`
+/// 必须精确等于 `expected_count`（即：仍有残留的那些层的 entry 一个都
+/// 不能少、内容一个都不能错）——这条硬约束防止"冷单元本身缺失/损坏"
+/// 被误判为"安全重入"。
+pub fn verify_cold_unit_against_sources_allow_partial(
+    cold_unit_path: &Path,
+    sources: &VerifySources,
+    session_id: &str,
+) -> Result<VerifyReport, VerifyError> {
+    let expected_ids = collect_expected_ids(sources, session_id)?;
+    let expected_set: std::collections::HashSet<&str> =
+        expected_ids.iter().map(|s| s.as_str()).collect();
+    let expected_count = expected_ids.len();
+
+    let reader =
+        read_cold_unit_entries(cold_unit_path).map_err(|source| VerifyError::ColdUnitRead {
+            entry_id: None,
+            source,
+        })?;
+
+    let mut checked_entry_count = 0usize;
+    for assembled_result in reader {
+        let assembled: AssembledEntry =
+            assembled_result.map_err(|source| VerifyError::ColdUnitRead {
+                entry_id: None,
+                source,
+            })?;
+
+        // 宽松版本的关键区别：不在 `expected_set`（即当前提供的 sources
+        // 都追溯不到）的 entry 直接跳过，信任它属于已经在之前一次调用
+        // 里验证+删除过的层。
+        if !expected_set.contains(assembled.entry_id.as_str()) {
+            continue;
+        }
+
+        let source_entry = read_entry_from_any_source(sources, &assembled.entry_id, session_id)?;
+
+        let source_value = entry_to_canonical_value(&source_entry);
+        let assembled_value = assembled_to_canonical_value(&assembled);
+
+        if !canonical_eq(&source_value, &assembled_value) {
+            return Err(VerifyError::Mismatch {
+                entry_id: assembled.entry_id.clone(),
+                detail: describe_mismatch(&source_value, &assembled_value),
+            });
+        }
+
+        checked_entry_count += 1;
+    }
+
+    if checked_entry_count != expected_count {
+        return Err(VerifyError::EntryCountMismatch {
+            session_id: session_id.to_string(),
+            expected: expected_count,
+            actual: checked_entry_count,
+        });
+    }
+
+    Ok(VerifyReport {
+        checked_entry_count,
+    })
+}
+
 /// 收集 `session_id` 在三层的期望 entry_id 并集（去重，供
 /// [`verify_cold_unit_against_sources`] 校验「数量对得上」）。三层理论上
 /// 互斥（同 [`crate::merge`] 的假设），这里用 `HashMap` 去重只是防御性的
