@@ -70,15 +70,18 @@ Spec/Plan 定稿,Phase 0-5 实现 + 终审收尾 3 项(AC7 接通/幂等窗口/A
 - 完整收尾文档(用户已选):同步 spec.md/plan.md 状态为完成;写 docs/archiver/ARCH.md(架构现状:crate 结构、冷单元格式、数据流);CHANGELOG;归档 exp/ 实验;更新 Claude 记忆。
 - 已知非阻塞项:v1 sealed_chunk seal 无 entry_id 列举能力(现网无 v1 实例,已记录)。
 
-## 新增:孤儿 entry 归档路径(`archive-orphans`,2026-07-16)
+## 新增:孤儿 entry 归档路径(`archive-orphans`,2026-07-16,已按用户需求细化为按链分组)
 
-`session_select.rs` 此前显式排除 `session_id IS NULL OR session_id=''` 的孤儿 entry(留言「留给未来单独的孤儿 entry 处理路径」)。history-v2 实测有 709 条孤儿(521 completed + 147 failed + 41 aborted,22.8MB),是没有 session 跟踪的真实请求,不应永久归不了档。已补齐:
+`session_select.rs` 此前显式排除 `session_id IS NULL OR session_id=''` 的孤儿 entry(留言「留给未来单独的孤儿 entry 处理路径」)。history-v2 实测有 709 条孤儿(521 completed + 147 failed + 41 aborted,22.8MB),是没有 session 跟踪的真实请求,不应永久归不了档。用户进一步分析发现这 709 条孤儿由 `prev_req_id` 串成 1 条完整会话链(连通分量=1,根=1),要求按会话链拆分归档 + 为每条链生成 session-id(并标记为「生成的、非原始数据」)。已按此细化落地(初版单容器 `__null_session__` 设计已废弃):
 
-- `session_select::select_cold_orphan_entry_ids` + `NULL_SESSION_CONTAINER_ID`(合成容器 session_id,仅用于冷单元文件名/`cold_meta`,**不覆盖**每个孤儿 entry 自己的 `session_id`——`SessionWriter::write_entry` 写入 `manifest_entry` 的是 `entry.session_id` 本身,已核实无损)。
-- `verify::verify_cold_unit_against_source_for_entry_ids`(期望集合由调用方直接给,孤儿场景无法按 `session_id` 反查)。
-- `delete::dry_run_orphans` / `delete::delete_orphan_entries`(同款四闸门,谓词换成 `session_id IS NULL OR session_id=''`)。
-- CLI `archive-orphans --hot-db --cutoff-ms [--cold-unit-dir] [--confirm] [--ledger-db]`,ledger 幂等 key 用容器 id。
-- 测试:`tests/archive_orphans_test.rs`(dry-run/confirm 删源/幂等重放/空 fixture 优雅报 0)+ `delete.rs`/`session_select.rs` 单元测试。全量 `cargo test`(126+ 单测 + 全部集成测试)与 `cargo clippy --all-targets -- -D warnings` 均干净。
+- `session_select::group_cold_orphan_entries_by_chain`:按 `prev_req_id` 无向连通分量分组(并查集),产出 `Vec<OrphanChainGroup>`——通用支持 N 组(history-v2 现网是 1 组,以后可能多组)。
+- `session_select::generate_chain_session_id`:为每条链生成确定性 id `gen-<sha256(该组字典序最小 entry_id)前16位hex>`(幂等,重跑同数据得同 id;多根时取字典序最小根,不依赖并查集内部代表元)。
+- `coldunit::writer::write_cold_unit_with_source_bytes_and_extra_meta`:支持在 `cold_meta` 里额外写任意 `(key, value)`,不影响 `manifest_entry` 里每个 entry 自己的 `session_id`(容器 id 与 entry 原始 `session_id` 是两个完全独立的存储位置,已用集成测试核实无损:还原后每条孤儿 entry 的 `session_id` 仍是 NULL/空字符串)。
+- `session_select::GENERATED_SESSION_ID_META_KEY`(`session_id_generated=1`)+ `ORIGINAL_SESSION_ID_NULL_META_KEY`(`original_session_id_null=1`):写入每个孤儿链冷单元的 `cold_meta`,标记该 session_id 是归档器合成的、原始数据里对应 entry 的 `session_id` 是 NULL。
+- `delete::delete_orphan_chain_groups`:替换旧的单冷单元版本——对每组冷单元分别做多源校验(全部通过才允许删除),删除谓词仍是跨全部孤儿的一次性 `session_id IS NULL OR ''` 批量删除(不按组拆分 DELETE,理由见函数文档),任一组校验失败则整批孤儿都不删除。
+- `cli::run_archive_orphans`:按分组循环写冷单元 + 校验,ledger key 改为每组的生成 session_id(各组独立幂等推进),全部组校验通过后统一走四闸门删源。
+- CLI 用法不变:`archive-orphans --hot-db --cutoff-ms [--cold-unit-dir] [--confirm] [--ledger-db]`。
+- 测试:`tests/archive_orphans_test.rs` 重写为 2 条独立 `prev_req_id` 链(`a1<-a2<-a3`、`b1<-b2`)的 fixture,断言拆分成 2 个冷单元、各自 id 确定性生成且带标记、每 entry 原始 `session_id` 无损、`verify-integrity` 通过、确认删除后源清空、非孤儿不受影响、幂等重跑;`delete.rs` 新增「任一组校验失败则整批拒绝删除」的回归测试。全量 `cargo test --test-threads=1`(131 lib 单测 + 全部集成测试)与 `cargo clippy --all-targets --all-features -- -D warnings` 均干净(并行跑测试时观察到 PSI 压力瞬时飙升触发 `MemoryPressure::Critical` 假阳性,是本机环境特性、与本次改动无关,串行跑是准确信号)。
 - 范围:目前只处理 HOT 侧孤儿;TIER-1/TIER-2 孤儿吸收留待未来扩展(若现网无此类残留则非阻塞)。
 
 ## 环境注意
