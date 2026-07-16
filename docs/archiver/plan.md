@@ -338,20 +338,51 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 **验收**（对应 spec）：
 - **AC7**：能读取 TIER-1/TIER-2 并无损重归档；跨 HOT/TIER-1 分裂 session 合并为完整 session（entry 集合=并集，无重无漏）；吸收后遗留文件校验通过后回收。
 
-## 8. Phase 5 — Ledger、幂等/可恢复、可观测收尾
+## 8. Phase 5 — 集成收尾（多源 verify + 分裂枚举 + 跨层回收 + 性能 + Ledger）
 
-**目标**：落地 NFR5（可观测）+ NFR6（幂等/可恢复）：持久化审计 ledger（`session → 冷单元路径/字节/校验结果/状态机状态/删源时间`），状态机 `archiving → archived-not-deleted → deleted`，支持中断重入；每 session 输出压缩比/去重率/碰撞数/耗时/内存峰值；把 Phase 3（删除）与 Phase 4（吸收）都接到 ledger 状态机上；CLI 整体收尾（`status`/`resume` 子命令）。
+> **范围扩写（2026-07-16 合并态复核发现）**：Phase 3/4 并行分支合并后,merged-state review 用「假装 Phase 5 编排器走完整链路」的第一人称模拟,暴露出 3 个 major + 2 minor 级**集成缝**——它们不是合并缺陷,而是两个并行分支各自按「HOT 单源」假设写、而 Phase 4 产出「Merged 多层」单元所致的真实接合工作。**Phase 5 不是「只接 ledger」,而是 5 块工作**(A-E)。若按「只接 ledger」估算会严重不足,且 merged 冷单元会永远过不了删源闸门。
 
-**涉及文件**：`src/ledger.rs`（用独立小 sqlite 文件持久化，例如 `archiver-ledger.db`，避免混进 HOT/冷单元；表设计 `ledger(session_id PK, cold_unit_path, bytes, verify_result, state, archived_at, deleted_at, source_tiers)` ）、`src/cli.rs`（`resume`/`status` 子命令）、把 `delete.rs`/`merge.rs` 的每一步改为「先查 ledger 当前状态，跳过已完成的步骤」。
+**目标**：把 Phase 3(删源)与 Phase 4(吸收)在合并态真正闭合,再接 ledger 状态机、幂等、可观测。落地 FR5/FR7/NFR5/NFR6 + AC4/AC7 端到端。
+
+### A. 多源 verify(major,阻断 merged 回收)
+- 现状 `verify::verify_cold_unit_against_source` 是**单源**签名(只查一个 conn 的 `entries_v2 WHERE session_id`,逐 entry 走 `hot::read_entry`)。Merged 冷单元的 entry 是 HOT+TIER-1+TIER-2 并集,单源 verify 必然 `EntryCountMismatch`/`SourceEntryRead` 失败 → merged 单元**永远过不了删源第二闸门** → 「吸收进冷单元但源永不回收」。
+- **改**:泛化为多源 verify——期望集 = 三层 `entries_v2 WHERE session_id` 并集(TIER-2 走 tier2_manifest);逐 entry 按其来源 tier 分派到 `tier1::read_tier1_entry`/`seal_reader::read_sealed_entry` 而非只 `hot::read_entry`。Hot-only session 退化为现有单源路径。
+- 测试:对一个 merged 冷单元的多源 verify 通过;人为让某层缺一条 entry → verify 失败不放行。
+
+### B. 分裂 session 枚举器(major,漏无 HOT 残留的分裂 session)
+- 现状 `session_select::select_cold_sessions` 只枚举 HOT `entries_v2`;`excluded_split_session_ids` 是 HOT 锚定、仅诊断用。**只存在于 TIER-1/TIER-2、HOT 已被 TS 级联删的分裂 session**(现网 3 个真实 t2 seal 正是此类)既不在 selected 也不在 excluded → **没有任何枚举器**把它交给 merge。
+- **加**:独立的分裂/遗留 session 枚举器,以 archive.db 的 `entries_v2`/`tier1_locator`/`tier2_manifest` 为锚(而非 HOT),产出 merge 的 worklist。明确 merge worklist ≠ `excluded_split_session_ids`。
+- 测试:构造只存于 TIER 的 session,断言被枚举器捕获并交给 merge。
+
+### C. 跨层删除 + seal 文件回收(minor→需骨架)
+- 现状 `delete::delete_session` 是**单库单 session 行级删除**,覆盖不到 TIER-1 的 entries_v2/entry_stages/tier1_locator 行、以及 TIER-2 seal **独立文件**。merge.rs 自述「唯一需新增」的「删 archive-t2-*.db 文件 + 清 tier2_manifest 行」在合并态只有文档+占位测试、无接口骨架。
+- **加**:merged/遗留 session 吸收校验通过后,回收面 = (a) TIER-1 archive.db 内该 session 的级联行 + tier1_locator;(b) TIER-2 seal 独立文件删除 + tier2_manifest 行清理;(c) archive-t1-*.db 列式文件(若有)。复用四闸门(dry-run/校验/确认/持久化),但删除动作扩到多库+文件系统。危险红线同 Phase 3(只对拷贝测)。
+- 测试:merged session 吸收+回收全链路(拷贝),断言三层源都清干净、seal 文件被删、冷单元完好。
+
+### D. run_archive 性能修复(major perf)
+- 现状 `cli.rs::run_archive` 对每个 selected session 都 `list_entry_ids`(全库)+ 对全库每 entry `read_entry` 再按 session 过滤 → O(sessions × total_entries),真实 16GB 库上不可用。合并态已有 Phase 4 的 `hot::list_entry_ids_for_session`(按 session 取 id)未被复用。
+- **改**:run_archive 改用 `list_entry_ids_for_session(conn, session_id)`。D 的收益直接影响 E 的 AC5 端到端基准能否达标。
+
+### E. Ledger + 幂等 + 可观测(原 Phase 5)
+- `src/ledger.rs`:独立 sqlite(`archiver-ledger.db`),表 `ledger(session_id PK, cold_unit_path, bytes, verify_result, state, archived_at, deleted_at, source_tiers)`,状态机 `archiving→archived-not-deleted→deleted`,非法转移拒绝。
+- 把 delete.rs/merge.rs 每步改为「先查 ledger 状态,跳过已完成」实现幂等重入。
+- CLI `status`/`resume` 子命令。可观测:每 session 报告含压缩比/去重率/碰撞数/耗时/内存峰值。
+
+### 收尾:2 个 minor + clippy
+- merge 的 TIER-2 分支 append 前断言 `entry.session_id == 目标 session_id`(不等报错,守 G5 自包含,never-swallow)。
+- `session_select::attach_tier1` 的 ATTACH URI 对含特殊字符路径做编码/参数化(健壮性)。
+- 统一清 clippy warning(约 20 条风格类),保持零 warning 基线。
 
 **TDD 步骤**：
-1. `tests/ledger_state_machine_test.rs`：断言合法状态转移（`archiving→archived-not-deleted→deleted`）与非法转移（如直接从 `archiving` 跳到 `deleted`）被拒绝。
-2. `tests/idempotent_resume_test.rs`（核心）：模拟「归档流程在 `archived-not-deleted` 状态后进程被杀」，重跑归档器，断言：不重复写冷单元（已存在的判断为幂等跳过）、能继续走到 `deleted`、最终结果与「一次性跑完」等价。对 Phase 3 的 delete 流程、Phase 4 的吸收流程各测一次（覆盖两条并行开发出来的路径都正确接上 ledger）。
-3. `tests/observability_test.rs`：断言每 session 归档后产出的报告结构包含压缩比、去重率、碰撞数、耗时、内存峰值字段（数值本身不强断言，断言字段存在且类型合理，例如压缩比 > 1）。
-4. CLI 收尾集成测试：`archiver status` 能列出 ledger 里各 session 的状态；`archiver resume` 能对处于中间状态的 session 继续推进。
-5. **`tests/e2e_ac5_benchmark`（major 修复——AC5 端到端复核）**：AC5（≤5min / ≤4GB RSS）在 Phase 2 只对孤立「压缩核」路径测过;但真实归档一次会叠加 Phase 3 的**第二次**强制 canonical 校验(写入时内部校验 + 删除前闸门校验)+ Phase 5 的 ledger 读写。故在收尾对真实 top-3 session 跑一次**完整流水线**(select→写冷单元→强制 verify→确认→删除→ledger)的端到端计时+内存基准(`--release`,`/usr/bin/time -v` 或 `/proc/self/status` VmHWM 采样),作为 AC5 的最终验收证据,而非只信 Phase 2 阶段数字。此为一次性基准+记录,不进 CI 单测。
-
-**内存策略**：ledger 本身是小型元数据表，无特殊内存考量；本阶段不引入新的大数据处理路径。
+1. A 多源 verify 测试(merged 通过 / 缺 entry 不放行)。
+2. B 分裂枚举器测试(只存于 TIER 的 session 被捕获)。
+3. C 跨层删除+seal 回收全链路测试(拷贝,三层清干净)。
+4. D run_archive 改 per-session 取 id(小 fixture 行为不变 + 复杂度回归护栏)。
+5. `tests/ledger_state_machine_test.rs`：合法/非法状态转移。
+6. `tests/idempotent_resume_test.rs`（核心）：`archived-not-deleted` 后进程被杀,重跑不重复写、继续走到 `deleted`、与一次性跑完等价。对 delete 与吸收两条路径各测。
+7. `tests/observability_test.rs`：报告含压缩比/去重率/碰撞数/耗时/内存峰值字段。
+8. CLI 收尾:`status` 列状态、`resume` 推进中间态。
+9. **`tests/e2e_ac5_benchmark`（AC5 端到端复核）**：对真实 top-3 session 跑一次**完整流水线**(select→写冷单元→强制 verify→确认→删除→ledger)的端到端计时+内存基准(`--release`,`/proc/self/status` VmHWM 采样),AC5 ≤5min/≤4GB。含 D 性能修复后复测。此为一次性基准+记录,不进 CI 单测。
 
 **依赖**：Phase 3、Phase 4（都需完成，串行收尾）。
 
