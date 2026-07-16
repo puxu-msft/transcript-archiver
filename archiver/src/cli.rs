@@ -28,6 +28,7 @@
 //! 删 seal 文件）。
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -44,6 +45,45 @@ use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceT
 use crate::merge::{self, MergeError, MergeSources};
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
 use crate::verify::{IntegrityError, IntegrityReport, VerifyError};
+
+/// **跨 session 并行编排的默认并发度**：`min(CPU 核数, 4)`。
+///
+/// **为什么不是核数（如本机 16 核）**：单个 session 归档的内存峰值可达
+/// 数 GB（真实高度重叠 session 的 seal 解压列 + 去重表 + 分块缓冲实测
+/// 达 2.7GB+），本机历史上多次因并发内存占用触发 OOM——保守默认是硬
+/// 约束（用户明确要求"别搞崩"），不是性能调优的次要考量。`--jobs` 仍
+/// 可由调用方显式调整（大 session 多、内存紧张时应调低到 2-3；小
+/// session 居多、内存充裕时可以调到接近核数），但**默认值必须保守**。
+pub fn default_parallel_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+}
+
+/// 一个 session 在并行批处理中失败的记录：**不中止整批**（对着 live
+/// 库跑，单 session 因 `database is locked`/校验失败/合并冲突等原因
+/// 失败时，应跳过它、继续处理其它 session，最后把全部失败汇总报告给
+/// 调用方——而不是让整个进程因为一个 session 的问题而提前退出，浪费
+/// 掉本批次里其它本可以顺利处理完的 session（never-swallow-errors 的
+/// 体现：失败不是被吞掉，而是被显式收集进报告）。
+#[derive(Debug)]
+pub struct SessionFailure {
+    pub session_id: String,
+    /// 失败原因的可读描述（`Display` 格式化后的错误链），不保留原始
+    /// 错误类型——并行 worker 之间的错误类型在 `run_archive`（
+    /// `PipelineError`）与 `run_archive_legacy`（`LegacyArchiveError`）
+    /// 之间不同，用统一的字符串描述便于两条编排路径共享同一个失败
+    /// 汇总类型，调用方需要更细粒度的错误处理时应改用非并行（串行）
+    /// 入口，那里仍返回强类型的 `Result<_, PipelineError>`。
+    pub error: String,
+}
+
+impl std::fmt::Display for SessionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session={} 失败: {}", self.session_id, self.error)
+    }
+}
 
 /// 读取当前进程的峰值常驻内存（`VmHWM`，单位 KB）。Linux-only，零依赖
 /// （与 `tests/blocks_bounded_memory_test.rs`/`tests/top3_sessions_
@@ -155,6 +195,17 @@ pub enum Command {
         /// 省略则使用 `<cold_unit_dir>/archiver-ledger.db`。
         #[arg(long)]
         ledger_db: Option<PathBuf>,
+        /// **跨 session 并行度**（多线程打满 CPU，紧急需求）。省略时
+        /// 默认 `min(CPU 核数, 4)`（见 [`default_parallel_jobs`]）——
+        /// 保守默认是硬约束：单 session 归档内存峰值可达数 GB，本机有
+        /// 多次 OOM 史，`--jobs` 越高同时在跑的 session 越多、总内存
+        /// 占用越高。若本批次大 session 较多/内存紧张，应显式调低到
+        /// 2-3；若本机内存充裕、session 普遍较小，可以调到接近核数。
+        /// 传 `1` 等价于纯串行（但仍走并行编排路径的容错语义——单
+        /// session 失败不中止整批，与传统串行 `archive` 行为的核心
+        /// 区别，见 [`run_archive_parallel`] 文档）。
+        #[arg(long)]
+        jobs: Option<usize>,
     },
 
     /// 列出 ledger 记录的当前状态（按 session_id 排序），供审计/排查。
@@ -203,6 +254,10 @@ pub enum Command {
         /// `--confirm`）。省略则只写冷单元 + 多源校验，不删除任何源。
         #[arg(long, default_value_t = false)]
         confirm: bool,
+        /// 跨 session 并行度，语义同 `Archive` 子命令的 `--jobs`（省略
+        /// 时默认 `min(CPU 核数, 4)`，见 [`default_parallel_jobs`]）。
+        #[arg(long)]
+        jobs: Option<usize>,
     },
 
     /// **AC6：冷单元完整性校验**——独立于「与源比对」，只检查冷单元
@@ -327,6 +382,9 @@ pub enum PipelineError {
 
     #[error(transparent)]
     Ledger(#[from] LedgerError),
+
+    #[error("创建并行线程池失败（--jobs 参数不合法或系统资源不足）: {0}")]
+    ThreadPool(#[from] rayon::ThreadPoolBuildError),
 }
 
 /// `dry-run` 子命令的一次运行报告：按冷却谓词选出的每个 session 各一条
@@ -550,12 +608,237 @@ pub fn run_archive(
     })
 }
 
+/// 单个 session 的归档结果（供 [`run_archive_parallel`] 的 worker 闭包
+/// 使用；串行入口 [`run_archive`] 出于"保持已冻结行为不变、不引入回归
+/// 风险"的考虑，暂不复用本函数——两者的业务逻辑镜像一致，仅连接生命
+/// 周期管理方式不同：并行版每个 session 各自开关连接，串行版复用外层
+/// 一个只读连接）。
+enum ArchivedOutcome {
+    Skipped,
+    Archived {
+        deleted: bool,
+        observability: Option<SessionObservability>,
+    },
+}
+
+/// **跨 session 并行编排的单 session 工作单元**：完整复刻 [`run_archive`]
+/// 循环体内一个 session 的处理逻辑，但**自成一体**——独立打开 HOT 只读
+/// 连接 + 独立打开 ledger 连接 + （若需要）独立打开可写连接，不与其它
+/// 并行 worker 共享任何 `rusqlite::Connection`（`Connection` 本身不是
+/// `Sync`，无法跨线程共享同一个连接；`open_readonly`/`LedgerStore::open`
+/// 都是轻量操作，每 session 各自打开一次的开销相对于写冷单元本身可
+/// 忽略不计）。
+fn archive_one_session_isolated(
+    hot_db: &std::path::Path,
+    session_id: &str,
+    cold_unit_dir: &std::path::Path,
+    confirm: bool,
+    ledger_db: &std::path::Path,
+) -> Result<ArchivedOutcome, PipelineError> {
+    let ledger = LedgerStore::open(ledger_db)?;
+    let target_state = if confirm {
+        LedgerState::Deleted
+    } else {
+        LedgerState::ArchivedNotDeleted
+    };
+
+    if ledger.has_reached(session_id, target_state)? {
+        return Ok(ArchivedOutcome::Skipped);
+    }
+
+    let baseline_hwm = read_vm_hwm_kb();
+    let start = Instant::now();
+
+    let existing = ledger.get(session_id)?;
+    let already_archived_not_deleted = matches!(
+        existing.as_ref().map(|r| r.state),
+        Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted)
+    );
+
+    let cold_path = cold_unit_dir.join(format!("{session_id}.db"));
+    let mut observability = None;
+
+    if !already_archived_not_deleted {
+        if existing.is_none() {
+            ledger.upsert(&LedgerRecord::new_archiving(
+                session_id.to_string(),
+                SourceTier::Hot,
+            ))?;
+        }
+
+        let read_conn = connection::open_readonly(hot_db)?;
+        let ids = list_entry_ids_for_session(&read_conn, session_id)?;
+        let entry_count = ids.len();
+        let entries_iter = ids.into_iter().map(|id| {
+            read_entry(&read_conn, &id).unwrap_or_else(|e| panic!("read_entry({id}) 失败: {e}"))
+        });
+
+        let handle = write_cold_unit(&cold_path, session_id, entries_iter, SourceTier::Hot)
+            .map_err(|source| PipelineError::Write {
+                session_id: session_id.to_string(),
+                source,
+            })?;
+
+        let elapsed = start.elapsed();
+        let after_hwm = read_vm_hwm_kb();
+        let vm_hwm_delta_kb = match (baseline_hwm, after_hwm) {
+            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            _ => None,
+        };
+        let dedup_rate = if entry_count > 0 {
+            Some(1.0 - (handle.stats.unique_object_count as f64 / entry_count as f64).min(1.0))
+        } else {
+            None
+        };
+
+        ledger.transition_to(session_id, LedgerState::ArchivedNotDeleted, |r| {
+            r.cold_unit_path = cold_path.display().to_string();
+            r.cold_unit_bytes = handle.stats.cold_unit_bytes;
+            r.source_bytes = handle.stats.source_bytes;
+            r.verify_passed = Some(true);
+            r.collisions = handle.stats.collisions;
+            r.archived_at_ms = Some(now_unix_ms());
+        })?;
+
+        observability = Some(SessionObservability {
+            session_id: session_id.to_string(),
+            compression_ratio: handle.stats.compression_ratio(),
+            dedup_rate,
+            unique_object_count: handle.stats.unique_object_count,
+            collisions: handle.stats.collisions,
+            elapsed_ms: elapsed.as_millis(),
+            vm_hwm_delta_kb,
+        });
+    }
+
+    let mut deleted = false;
+    if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
+        let write_conn = connection::open_readwrite_busy(hot_db)?;
+        delete::delete_session(&write_conn, &cold_path, session_id, true).map_err(|source| {
+            PipelineError::Delete {
+                session_id: session_id.to_string(),
+                source: Box::new(source),
+            }
+        })?;
+        ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+            r.deleted_at_ms = Some(now_unix_ms());
+        })?;
+        deleted = true;
+    }
+
+    Ok(ArchivedOutcome::Archived {
+        deleted,
+        observability,
+    })
+}
+
+/// **`archive --jobs N` 并行编排入口**：与 [`run_archive`] 选出同一批
+/// 候选 session，用一个大小为 `jobs` 的线程池并发处理，session 之间
+/// 完全独立（各自打开连接、各自写独立的冷单元文件）。
+///
+/// **单 session 失败不中止整批（对着 live 库跑的核心诉求）**：某个
+/// session 因 `database is locked`（SQLite 写锁竞争）或其它错误失败
+/// 时，跳过它、继续处理其它 session，最终把全部失败汇总进返回值的
+/// `failures` 字段（对应 CLI 层打印失败列表），而不是让整个进程因
+/// 一个 session 的问题而 `Err` 提前退出——这是并行版与串行版
+/// [`run_archive`] 在容错语义上的核心差异（串行版仍保留"任一失败即
+/// 整批中止"的行为，供需要强一致性中止语义的调用方使用）。
+///
+/// **内存约束（关键）**：`jobs` 应保守设置（默认见
+/// [`default_parallel_jobs`]，`min(核数, 4)`）——单 session 峰值内存可达
+/// 数 GB，`jobs` 越高，同时在跑的 session 数越多，总内存占用越高，本机
+/// 有多次 OOM 史，调用方必须自行按"当前批次里大 session 的数量/大小"
+/// 估算合适的并发度，本函数不做运行时内存探测（那需要动态调度，超出
+/// 本次并行化的范围，留给调用方按经验设置 `--jobs`）。
+pub fn run_archive_parallel(
+    hot_db: &std::path::Path,
+    tier1_db: Option<&std::path::Path>,
+    cutoff_ms: i64,
+    cold_unit_dir: &std::path::Path,
+    confirm: bool,
+    ledger_db: &std::path::Path,
+    jobs: usize,
+) -> Result<(ArchiveRunReport, Vec<SessionFailure>), PipelineError> {
+    std::fs::create_dir_all(cold_unit_dir)?;
+    // ledger 文件必须先存在（建表），worker 线程才能安全地各自
+    // `LedgerStore::open` 同一个文件——避免多线程第一次打开时的
+    // `CREATE TABLE IF NOT EXISTS` 竞争（虽然 `IF NOT EXISTS` 本身是
+    // 幂等的，sqlite 在此仍可能因为并发 DDL 报 `database is locked`；
+    // 提前串行建表可以完全避免这类瞬时冲突）。
+    let _ = LedgerStore::open(ledger_db)?;
+
+    let selection =
+        session_select::select_cold_sessions(hot_db, tier1_db, &SessionSelectConfig { cutoff_ms })?;
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build()
+        .map_err(PipelineError::ThreadPool)?;
+
+    let archived_session_ids = Mutex::new(Vec::new());
+    let deleted_session_ids = Mutex::new(Vec::new());
+    let skipped_already_done_session_ids = Mutex::new(Vec::new());
+    let observability = Mutex::new(Vec::new());
+    let failures = Mutex::new(Vec::new());
+
+    pool.install(|| {
+        use rayon::prelude::*;
+        selection
+            .selected_session_ids
+            .par_iter()
+            .for_each(|session_id| {
+                match archive_one_session_isolated(
+                    hot_db,
+                    session_id,
+                    cold_unit_dir,
+                    confirm,
+                    ledger_db,
+                ) {
+                    Ok(ArchivedOutcome::Skipped) => {
+                        skipped_already_done_session_ids
+                            .lock()
+                            .unwrap()
+                            .push(session_id.clone());
+                    }
+                    Ok(ArchivedOutcome::Archived {
+                        deleted,
+                        observability: obs,
+                    }) => {
+                        archived_session_ids.lock().unwrap().push(session_id.clone());
+                        if deleted {
+                            deleted_session_ids.lock().unwrap().push(session_id.clone());
+                        }
+                        if let Some(obs) = obs {
+                            observability.lock().unwrap().push(obs);
+                        }
+                    }
+                    Err(err) => {
+                        failures.lock().unwrap().push(SessionFailure {
+                            session_id: session_id.clone(),
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            });
+    });
+
+    let report = ArchiveRunReport {
+        archived_session_ids: archived_session_ids.into_inner().unwrap(),
+        deleted_session_ids: deleted_session_ids.into_inner().unwrap(),
+        skipped_already_done_session_ids: skipped_already_done_session_ids.into_inner().unwrap(),
+        excluded_split_session_ids: selection.excluded_split_session_ids,
+        observability: observability.into_inner().unwrap(),
+    };
+    Ok((report, failures.into_inner().unwrap()))
+}
+
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
 
 /// `ledger-status` 子命令：列出全部 ledger 记录（按 session_id 排序）。
 pub fn run_ledger_status(ledger_db: &std::path::Path) -> Result<Vec<LedgerRecord>, PipelineError> {
@@ -644,6 +927,9 @@ pub enum LegacyArchiveError {
         #[source]
         source: Box<DeleteError>,
     },
+
+    #[error("创建并行线程池失败（--jobs 参数不合法或系统资源不足）: {0}")]
+    ThreadPool(#[from] rayon::ThreadPoolBuildError),
 }
 
 /// 一个 legacy/split session 吸收的可观测报告。
@@ -1022,6 +1308,319 @@ pub fn run_archive_legacy(
         skipped_already_done_session_ids,
         session_reports,
     })
+}
+
+/// **跨 session 并行编排的单 session 工作单元（`archive-legacy`）**：
+/// 完整复刻 [`run_archive_legacy`] 循环体内一个 session 的处理逻辑，
+/// 但独立打开 HOT/TIER-1 连接 + 独立打开 ledger 连接——不与其它并行
+/// worker 共享任何 `rusqlite::Connection`（理由同
+/// [`archive_one_session_isolated`]）。
+fn archive_legacy_one_session_isolated(
+    hot_db: &std::path::Path,
+    tier1_db: &std::path::Path,
+    tier2_dir: &std::path::Path,
+    session_id: &str,
+    cold_unit_dir: &std::path::Path,
+    ledger_db: &std::path::Path,
+    confirm: bool,
+) -> Result<(LegacySessionReport, bool), LegacyArchiveError> {
+    let ledger = LedgerStore::open(ledger_db)?;
+    let target_state = if confirm {
+        LedgerState::Deleted
+    } else {
+        LedgerState::ArchivedNotDeleted
+    };
+
+    let hot_conn = connection::open_readonly(hot_db)?;
+    let tier1_conn = connection::open_readonly(tier1_db)?;
+    let tier1_seal_dir = tier1_db.parent().unwrap_or(tier2_dir);
+
+    if ledger.has_reached(session_id, target_state)? {
+        return Ok((
+            LegacySessionReport {
+                session_id: session_id.to_string(),
+                hot_count: 0,
+                tier1_count: 0,
+                tier2_count: 0,
+                cross_tier_duplicate_count: 0,
+                compression_ratio: None,
+                collisions: 0,
+                deleted: false,
+            },
+            true, // skipped
+        ));
+    }
+
+    let cold_path = cold_unit_dir.join(format!("{session_id}.db"));
+    let existing = ledger.get(session_id)?;
+    let already_archived_not_deleted = matches!(
+        existing.as_ref().map(|r| r.state),
+        Some(LedgerState::ArchivedNotDeleted) | Some(LedgerState::Deleted)
+    );
+
+    let seal_files = resolve_tier2_seal_files(&tier1_conn, tier2_dir, session_id)?;
+    let mut confirmed_seal_files = Vec::new();
+    for f in seal_files {
+        if seal_file_contains_session(&f, session_id)? {
+            confirmed_seal_files.push(f);
+        }
+    }
+
+    let hot_has_rows: bool = hot_conn
+        .query_row(
+            "SELECT 1 FROM entries_v2 WHERE session_id = ?1 LIMIT 1",
+            [session_id],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    let hot_source = if hot_has_rows { Some(&hot_conn) } else { None };
+    let tier1_has_rows: bool = tier1_conn
+        .query_row(
+            "SELECT 1 FROM entries_v2 WHERE session_id = ?1 LIMIT 1",
+            [session_id],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    let tier1_locator_has_rows: bool = {
+        let has_locator_table: bool = tier1_conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier1_locator'",
+                [],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        has_locator_table
+            && tier1_conn
+                .query_row(
+                    "SELECT 1 FROM tier1_locator WHERE session_id = ?1 LIMIT 1",
+                    [session_id],
+                    |_row| Ok(()),
+                )
+                .optional()?
+                .is_some()
+    };
+    let tier1_manifest_has_rows: bool = {
+        let has_manifest_table: bool = tier1_conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier2_manifest'",
+                [],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        has_manifest_table
+            && tier1_conn
+                .query_row(
+                    "SELECT 1 FROM tier2_manifest WHERE session_id = ?1 LIMIT 1",
+                    [session_id],
+                    |_row| Ok(()),
+                )
+                .optional()?
+                .is_some()
+    };
+    let tier1_source = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows {
+        Some((&tier1_conn, tier1_seal_dir))
+    } else {
+        None
+    };
+
+    let mut compression_ratio = None;
+    let mut collisions = 0u64;
+    let mut hot_count = 0usize;
+    let mut tier1_count = 0usize;
+    let mut tier2_count = 0usize;
+    let mut cross_tier_duplicate_count = 0usize;
+
+    if !already_archived_not_deleted {
+        if existing.is_none() {
+            ledger.upsert(&LedgerRecord::new_archiving(
+                session_id.to_string(),
+                SourceTier::Merged,
+            ))?;
+        }
+
+        let merge_sources = MergeSources {
+            hot: hot_source,
+            tier1: tier1_source,
+            tier2_seal_files: confirmed_seal_files.clone(),
+        };
+        let (merged, stats) = merge::collect_session_entries(session_id, &merge_sources)
+            .map_err(|source| LegacyArchiveError::Merge {
+                session_id: session_id.to_string(),
+                source,
+            })?;
+        hot_count = stats.hot_count;
+        tier1_count = stats.tier1_count;
+        tier2_count = stats.tier2_count;
+        cross_tier_duplicate_count = stats.cross_tier_duplicate_count;
+
+        let handle = write_cold_unit(&cold_path, session_id, merged, SourceTier::Merged)
+            .map_err(|source| LegacyArchiveError::Write {
+                session_id: session_id.to_string(),
+                source,
+            })?;
+        compression_ratio = handle.stats.compression_ratio();
+        collisions = handle.stats.collisions;
+
+        let verify_sources = crate::verify::VerifySources {
+            hot: hot_source,
+            tier1: tier1_source,
+            tier2_seal_files: confirmed_seal_files.clone(),
+        };
+        let verify_report = crate::verify::verify_cold_unit_against_sources(
+            &cold_path,
+            &verify_sources,
+            session_id,
+        )
+        .map_err(|source| LegacyArchiveError::Verify {
+            session_id: session_id.to_string(),
+            source: Box::new(source),
+        })?;
+        let _ = verify_report;
+
+        ledger.transition_to(session_id, LedgerState::ArchivedNotDeleted, |r| {
+            r.cold_unit_path = cold_path.display().to_string();
+            r.cold_unit_bytes = handle.stats.cold_unit_bytes;
+            r.source_bytes = handle.stats.source_bytes;
+            r.verify_passed = Some(true);
+            r.collisions = handle.stats.collisions;
+            r.archived_at_ms = Some(now_unix_ms());
+        })?;
+    }
+
+    let mut deleted = false;
+    if confirm && !ledger.has_reached(session_id, LedgerState::Deleted)? {
+        let hot_write_conn = if hot_has_rows {
+            Some(connection::open_readwrite_busy(hot_db)?)
+        } else {
+            None
+        };
+        let tier1_write_conn = if tier1_has_rows || tier1_locator_has_rows || tier1_manifest_has_rows
+        {
+            Some(connection::open_readwrite_busy(tier1_db)?)
+        } else {
+            None
+        };
+
+        let delete_sources = MergedDeleteSources {
+            hot: hot_write_conn.as_ref(),
+            tier1: tier1_write_conn.as_ref().map(|c| (c, tier1_seal_dir)),
+            tier2_seal_files: confirmed_seal_files.clone(),
+        };
+        delete::delete_merged_or_legacy_session(&cold_path, &delete_sources, session_id, true)
+            .map_err(|source| LegacyArchiveError::Delete {
+                session_id: session_id.to_string(),
+                source: Box::new(source),
+            })?;
+        ledger.transition_to(session_id, LedgerState::Deleted, |r| {
+            r.deleted_at_ms = Some(now_unix_ms());
+        })?;
+        deleted = true;
+    }
+
+    Ok((
+        LegacySessionReport {
+            session_id: session_id.to_string(),
+            hot_count,
+            tier1_count,
+            tier2_count,
+            cross_tier_duplicate_count,
+            compression_ratio,
+            collisions,
+            deleted,
+        },
+        false, // not skipped
+    ))
+}
+
+/// **`archive-legacy --jobs N` 并行编排入口**：与 [`run_archive_legacy`]
+/// 选出同一个 worklist（两类枚举的并集），用一个大小为 `jobs` 的线程池
+/// 并发处理，session 之间完全独立（各自打开 HOT/TIER-1 连接、各自写
+/// 独立的冷单元文件）。单 session 失败（如 `database is locked`/合并
+/// 冲突/校验失败）不中止整批——跳过、继续处理其它 session，最终汇总进
+/// 返回值的 `failures`（语义与 [`run_archive_parallel`] 一致）。
+pub fn run_archive_legacy_parallel(
+    hot_db: &std::path::Path,
+    tier1_db: &std::path::Path,
+    tier2_dir: &std::path::Path,
+    cold_unit_dir: &std::path::Path,
+    ledger_db: &std::path::Path,
+    confirm: bool,
+    jobs: usize,
+) -> Result<(ArchiveLegacyRunReport, Vec<SessionFailure>), LegacyArchiveError> {
+    std::fs::create_dir_all(cold_unit_dir)?;
+    let _ = LedgerStore::open(ledger_db)?; // 提前串行建表，避免并发 DDL 竞争。
+
+    let tier_only_ids = session_select::enumerate_tier_only_split_sessions(hot_db, tier1_db)?;
+    let selection = session_select::select_cold_sessions(
+        hot_db,
+        Some(tier1_db),
+        &SessionSelectConfig {
+            cutoff_ms: now_unix_ms(),
+        },
+    )?;
+    let mut worklist: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in tier_only_ids
+        .into_iter()
+        .chain(selection.excluded_split_session_ids)
+    {
+        if seen.insert(id.clone()) {
+            worklist.push(id);
+        }
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build()
+        .map_err(LegacyArchiveError::ThreadPool)?;
+
+    let processed_session_ids = Mutex::new(Vec::new());
+    let skipped_already_done_session_ids = Mutex::new(Vec::new());
+    let session_reports = Mutex::new(Vec::new());
+    let failures = Mutex::new(Vec::new());
+
+    pool.install(|| {
+        use rayon::prelude::*;
+        worklist.par_iter().for_each(|session_id| {
+            match archive_legacy_one_session_isolated(
+                hot_db,
+                tier1_db,
+                tier2_dir,
+                session_id,
+                cold_unit_dir,
+                ledger_db,
+                confirm,
+            ) {
+                Ok((_report, true)) => {
+                    skipped_already_done_session_ids
+                        .lock()
+                        .unwrap()
+                        .push(session_id.clone());
+                }
+                Ok((report, false)) => {
+                    processed_session_ids.lock().unwrap().push(session_id.clone());
+                    session_reports.lock().unwrap().push(report);
+                }
+                Err(err) => {
+                    failures.lock().unwrap().push(SessionFailure {
+                        session_id: session_id.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            }
+        });
+    });
+
+    let report = ArchiveLegacyRunReport {
+        processed_session_ids: processed_session_ids.into_inner().unwrap(),
+        skipped_already_done_session_ids: skipped_already_done_session_ids.into_inner().unwrap(),
+        session_reports: session_reports.into_inner().unwrap(),
+    };
+    Ok((report, failures.into_inner().unwrap()))
 }
 
 #[cfg(test)]
