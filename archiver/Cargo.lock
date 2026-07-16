@@ -81,6 +81,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "flate2",
+ "memchr",
  "predicates",
  "rmp-serde",
  "rusqlite",

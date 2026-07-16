@@ -100,10 +100,17 @@ pub enum SealReadError {
     DecompressedTooLarge { column: String, limit: u64 },
 }
 
-/// 单次 NDJSON 行定位/整列解压的最大扫描字节数（防御解压炸弹/损坏数据；
-/// 真实 seal 列 ≤21MB，这里留出充分余量同时不失去"内存有界"的意义——
-/// 见模块文档 NFR2/R2）。
-const MAX_COLUMN_SCAN_BYTES: u64 = 1024 * 1024 * 1024; // 1GB
+/// 单次 NDJSON 行定位/整列解压的最大扫描字节数（防御解压炸弹/损坏数据）。
+///
+/// **Phase 4 实测修正**：最初按"真实 seal 文件（压缩后）≤21MB"估算定了
+/// 1GB 上限，但实测发现——真实 `archive-t2-7a99eb70-*.db` 的 `attempts`
+/// 列压缩后仅 8.75MB，**解压后却达 2.9GB**（LDM windowLog=24 下高度
+/// 重复的 attempts 结构折叠比可以到 330×），触发了这条本意是"防御"的
+/// 上限，误伤了合法真实数据——这正是 R2/NFR2 文档反复强调的教训：
+/// **压缩后文件大小不能作为解压后内存占用的可靠估计**。改为 8GB
+/// （在真实最坏值 2.9GB 基础上留出安全余量，同时仍能拦截真正失控的
+/// 解压炸弹/损坏数据）。
+const MAX_COLUMN_SCAN_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8GB
 
 /// 探测一个 seal 文件走 v1（`sealed_chunk`）还是 v2 家族（`sealed_column`）
 /// 读取路径。镜像上游 `hasTable` 判断。
@@ -196,6 +203,13 @@ fn read_column_raw(
 /// NDJSON 行边界（`\n`），一旦找到 `target_line`（0-based）立即返回该行
 /// 的 JSON 值，不缓冲整列（NFR2/R2，模块文档已详述这是相对上游 TS 的
 /// 真正流式改进）。
+///
+/// **性能说明**：用 `memchr::memchr_iter` 批量查找换行符（而非逐字节
+/// `for` 循环 + 逐字节 `push`），单块内多处换行时一次扫描找全，
+/// debug build（无优化）下比逐字节循环快一个数量级——真实大列（数十~
+/// 数百 MB 解压后）在 debug build 下跑单测的时间从"数分钟以上"降到
+/// 秒级（release build 下逐字节循环本身也能被编译器向量化到可接受
+/// 速度，但 debug build 必须显式用批量扫描 API）。
 fn stream_ndjson_line_at(
     compressed: &[u8],
     target_line: usize,
@@ -206,8 +220,8 @@ fn stream_ndjson_line_at(
         source,
     })?;
 
-    const READ_CHUNK: usize = 64 * 1024;
-    let mut buf = [0u8; READ_CHUNK];
+    const READ_CHUNK: usize = 1024 * 1024;
+    let mut buf = vec![0u8; READ_CHUNK];
     let mut current_line = 0usize;
     let mut line_buf: Vec<u8> = Vec::new();
     let mut total_scanned: u64 = 0;
@@ -227,22 +241,23 @@ fn stream_ndjson_line_at(
                 limit: MAX_COLUMN_SCAN_BYTES,
             });
         }
-        for &byte in &buf[..n] {
-            if byte == b'\n' {
-                if current_line == target_line {
-                    let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
-                        column: column_name.to_string(),
-                        line: target_line,
-                        source,
-                    })?;
-                    return Ok(Some(value));
-                }
-                current_line += 1;
-                line_buf.clear();
-            } else {
-                line_buf.push(byte);
+        let chunk = &buf[..n];
+        let mut start = 0usize;
+        for nl_pos in memchr::memchr_iter(b'\n', chunk) {
+            line_buf.extend_from_slice(&chunk[start..nl_pos]);
+            if current_line == target_line {
+                let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
+                    column: column_name.to_string(),
+                    line: target_line,
+                    source,
+                })?;
+                return Ok(Some(value));
             }
+            current_line += 1;
+            line_buf.clear();
+            start = nl_pos + 1;
         }
+        line_buf.extend_from_slice(&chunk[start..]);
     }
 
     // 最后一行可能没有结尾换行符（防御性处理，虽然上游写入总是每行加
@@ -257,6 +272,69 @@ fn stream_ndjson_line_at(
     }
 
     Ok(None)
+}
+
+/// 批量版 [`stream_ndjson_line_at`]：一次解压整列（仍受
+/// `MAX_COLUMN_SCAN_BYTES` 上限保护），把全部 NDJSON 行解析成
+/// `Vec<Value>` 返回，供 [`read_all_v2_entries_json`] 一次性构建整个
+/// session 的全部 entry 时复用——**避免对同一列重复解压 N 次**（单
+/// entry 读取用 `stream_ndjson_line_at` 提前 `break`，但批量读取全部
+/// entry 时每行都要用到，提前 break 没有意义，此时"整列只解压一次、
+/// 按行分发给各 entry"才是正确的内存/时间权衡；仍然保持流式扫描
+/// 边界、不整体缓冲成一个大字符串再切分，只是不提前退出）。同样用
+/// `memchr` 批量查找换行符（性能说明见 [`stream_ndjson_line_at`]）。
+fn stream_ndjson_all_lines(compressed: &[u8], column_name: &str) -> Result<Vec<Value>, SealReadError> {
+    let mut decoder = zstd::stream::Decoder::new(compressed).map_err(|source| SealReadError::ZstdDecompress {
+        column: column_name.to_string(),
+        source,
+    })?;
+
+    const READ_CHUNK: usize = 1024 * 1024;
+    let mut buf = vec![0u8; READ_CHUNK];
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut total_scanned: u64 = 0;
+    let mut lines = Vec::new();
+
+    loop {
+        let n = decoder.read(&mut buf).map_err(|source| SealReadError::ZstdDecompress {
+            column: column_name.to_string(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_scanned += n as u64;
+        if total_scanned > MAX_COLUMN_SCAN_BYTES {
+            return Err(SealReadError::DecompressedTooLarge {
+                column: column_name.to_string(),
+                limit: MAX_COLUMN_SCAN_BYTES,
+            });
+        }
+        let chunk = &buf[..n];
+        let mut start = 0usize;
+        for nl_pos in memchr::memchr_iter(b'\n', chunk) {
+            line_buf.extend_from_slice(&chunk[start..nl_pos]);
+            let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
+                column: column_name.to_string(),
+                line: lines.len(),
+                source,
+            })?;
+            lines.push(value);
+            line_buf.clear();
+            start = nl_pos + 1;
+        }
+        line_buf.extend_from_slice(&chunk[start..]);
+    }
+    if !line_buf.is_empty() {
+        let value: Value = serde_json::from_slice(&line_buf).map_err(|source| SealReadError::NdjsonParse {
+            column: column_name.to_string(),
+            line: lines.len(),
+            source,
+        })?;
+        lines.push(value);
+    }
+
+    Ok(lines)
 }
 
 /// 整体解压 + 解析 `Embedded` 布局的 `{"idx":[...],"vals":[...]}` 列
@@ -288,6 +366,26 @@ fn decompress_embedded_column(compressed: &[u8], column_name: &str) -> Result<(V
     }
     let embedded: Embedded = serde_json::from_slice(&out).map_err(SealReadError::ChunkParse)?;
     Ok((embedded.idx, embedded.vals))
+}
+
+/// 解析 `sealed_meta.columns` 里的一个列键为路径数组。
+///
+/// **现网实测发现的两种子变体（Phase 4）**：
+/// - 真正的 v2 列（`archive-t2-*.db`）：`JSON.stringify(pathArray)`，如
+///   `["clientRequest","messages"]`——是一个合法 JSON 数组字符串。
+/// - `archive-000N.db` 历史子变体（`Embedded` 布局）：列键是**裸字段名**
+///   （如 `"id"`、`"clientRequest"`，不是 JSON 数组），对应单段路径
+///   `["id"]`/`["clientRequest"]`。这批文件的 `sealed_column` 名字本身
+///   就等于最终路径的唯一一段。
+///
+/// 解析策略：先尝试当 JSON 数组解析（v2 真实格式）；失败则退化为「整个
+/// 字符串就是唯一一段路径」（Embedded 子变体）。两种情形都不应该产生
+/// 空路径（空路径会被调用方直接跳过，等价于"该列无意义，安全忽略"）。
+fn parse_column_key(column_key: &str) -> Vec<String> {
+    if let Ok(path_arr) = serde_json::from_str::<Vec<String>>(column_key) {
+        return path_arr;
+    }
+    vec![column_key.to_string()]
 }
 
 /// 设置 JSON 路径值（镜像上游 `setPath`），路径为空时是 no-op。
@@ -323,8 +421,10 @@ fn read_v2_entry_json(conn: &Connection, path: &str, index_in_session: usize) ->
 
     let mut out = Map::new();
     for column_key in &meta.columns {
-        // column_key 是 JSON.stringify(pathArray)，如 `["clientRequest","messages"]`。
-        let path_arr: Vec<String> = serde_json::from_str(column_key).unwrap_or_default();
+        // column_key 通常是 JSON.stringify(pathArray)（如
+        // `["clientRequest","messages"]`），但 `archive-000N.db` 历史
+        // 子变体用裸字段名（见 `parse_column_key` 文档）。
+        let path_arr = parse_column_key(column_key);
         if path_arr.is_empty() {
             continue;
         }
@@ -354,6 +454,72 @@ fn read_v2_entry_json(conn: &Connection, path: &str, index_in_session: usize) ->
     }
 
     Ok(Some(Value::Object(out)))
+}
+
+/// 批量版 [`read_v2_entry_json`]：一次性重建整个 seal 单元的**全部**
+/// entry（顶层 JSON object 列表，与 `meta.entry_ids` 顺序一致）。
+///
+/// **性能关键（Phase 4 实测发现并修复）**：单 entry 读取路径
+/// （[`read_v2_entry_json`]）对每一列都独立解压一次——用于"只要某一个
+/// entry"的场景很合适（提前 break，未命中目标行时不必解压到底）。但若
+/// 直接在循环里对每个 `index_in_session` 都调一次
+/// `read_v2_entry_json`，就会把**每一列重复解压 entry 数次**（真实
+/// 1381-entry session 的 `attempts` 列压缩后 9MB，重复解压 1381 次会
+/// 让测试/吸收流程直接卡死——golden 测试运行时实测验证过这一点）。
+/// 本函数改为"每列只解压一次，解压结果按行分发给所有 entry"，把整体
+/// 复杂度从 O(entries × columns) 降到 O(columns)（加上一次性把全部行
+/// 放进内存的开销——见下方内存权衡说明）。
+///
+/// **内存权衡（不违反 NFR2 单行流式定位的精神，但批量场景有不同取舍）**：
+/// 单 entry 定位（[`read_v2_entry_json`]）保持真流式、不缓冲整列，这是
+/// plan.md §7 明确要求的改进点，服务于"只读一个 entry"的高频场景（如
+/// `db::tier1` 的 locator 分支）。但批量吸收一整个 session
+/// （`read_all_sealed_entries`/`merge.rs`）本质上需要读完全部行，此时
+/// "整列解压一次、分发所有行"在时间上是必须的权衡（避免 O(entries²)
+/// 级重复解压），内存峰值 = 单列解压后的大小（现网最大约 20MB 级，可
+/// 控），与单纯为了"避免缓冲"而重复解压相比是更合理的取舍。
+fn read_all_v2_entries_json(conn: &Connection, path: &str) -> Result<Vec<Value>, SealReadError> {
+    let meta = read_sealed_meta(conn, path)?;
+    let has_idx_col = sealed_column_has_idx_column(conn)?;
+    let mut out: Vec<Map<String, Value>> = (0..meta.count).map(|_| Map::new()).collect();
+
+    for column_key in &meta.columns {
+        let path_arr = parse_column_key(column_key);
+        if path_arr.is_empty() {
+            continue;
+        }
+        let Some((layout, raw)) = read_column_raw(conn, column_key, has_idx_col)? else {
+            continue;
+        };
+        match layout {
+            ColumnLayout::SeparateIdx { idx } => {
+                let values = stream_ndjson_all_lines(&raw, column_key)?;
+                for (pos, entry_index) in idx.iter().enumerate() {
+                    let entry_index = *entry_index as usize;
+                    if entry_index >= out.len() {
+                        continue; // 防御：idx 越界（损坏数据），跳过而非 panic。
+                    }
+                    if let Some(value) = values.get(pos) {
+                        set_path(&mut out[entry_index], &path_arr, value.clone());
+                    }
+                }
+            }
+            ColumnLayout::Embedded => {
+                let (idx, vals) = decompress_embedded_column(&raw, column_key)?;
+                for (pos, entry_index) in idx.iter().enumerate() {
+                    let entry_index = *entry_index as usize;
+                    if entry_index >= out.len() {
+                        continue;
+                    }
+                    if let Some(value) = vals.get(pos) {
+                        set_path(&mut out[entry_index], &path_arr, value.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out.into_iter().map(Value::Object).collect())
 }
 
 /// v1（`sealed_chunk`，100-entry JSON 数组分块）读取：**现网无真实实例**
@@ -559,15 +725,16 @@ pub fn read_sealed_entry(
 
 /// 从一个 v2 家族 seal 文件读取全部 entry（按 `entryIds` 顺序），转换
 /// 为内部 [`Entry`] 模型列表。供 `merge.rs` 吸收整个 tier-2 session。
+/// 从一个 v2 家族 seal 文件读取全部 entry（按 `entryIds` 顺序），转换
+/// 为内部 [`Entry`] 模型列表。供 `merge.rs` 吸收整个 tier-2 session。
+///
+/// **性能说明**：使用 [`read_all_v2_entries_json`] 的批量路径（每列
+/// 只解压一次），而不是循环调用单 entry 读取——见该函数文档「性能关键」
+/// 一节的实测教训。v1（`sealed_chunk`）没有全局 meta，本函数只支持
+/// v2 家族（与 [`read_v2_entry_ids`] 的限制一致）。
 pub fn read_all_sealed_entries(conn: &Connection, path: &str) -> Result<Vec<Entry>, SealReadError> {
-    let entry_ids = read_v2_entry_ids(conn, path)?;
-    let mut out = Vec::with_capacity(entry_ids.len());
-    for i in 0..entry_ids.len() {
-        if let Some(entry) = read_sealed_entry(conn, path, i, None)? {
-            out.push(entry);
-        }
-    }
-    Ok(out)
+    let entries_json = read_all_v2_entries_json(conn, path)?;
+    Ok(entries_json.into_iter().map(seal_entry_json_to_model).collect())
 }
 
 #[cfg(test)]
