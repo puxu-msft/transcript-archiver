@@ -4,26 +4,15 @@
 //! TDD：本文件先于 `src/cli.rs`/`src/db/connection.rs` 的实现写出，
 //! 第一次跑必然失败（fixture 尚不存在或 CLI 未接线），随实现完善逐步转绿。
 
-use std::path::Path;
-
 use assert_cmd::Command;
 use predicates::prelude::*;
 
-fn fixture_path(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(name)
-}
+mod common;
 
 #[test]
 fn status_on_hot_small_fixture_reports_at_least_one_session() {
-    let db = fixture_path("hot_small.db");
-    assert!(
-        db.exists(),
-        "fixture {:?} 不存在——请先运行 archiver/scripts/extract_fixtures.py",
-        db
-    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = common::create_history_fixture(dir.path(), "history.db");
 
     Command::cargo_bin("archiver")
         .expect("archiver binary should build")
@@ -37,7 +26,8 @@ fn status_on_hot_small_fixture_reports_at_least_one_session() {
 
 #[test]
 fn status_on_hot_small_fixture_session_count_at_least_one() {
-    let db = fixture_path("hot_small.db");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = common::create_history_fixture(dir.path(), "history.db");
     let output = Command::cargo_bin("archiver")
         .expect("archiver binary should build")
         .arg("status")
@@ -65,8 +55,8 @@ fn status_on_hot_small_fixture_session_count_at_least_one() {
 
 #[test]
 fn status_on_tier1_small_fixture_also_works() {
-    let db = fixture_path("tier1_small.db");
-    assert!(db.exists(), "fixture {:?} 不存在", db);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = common::create_history_fixture(dir.path(), "archive.db");
 
     Command::cargo_bin("archiver")
         .expect("archiver binary should build")

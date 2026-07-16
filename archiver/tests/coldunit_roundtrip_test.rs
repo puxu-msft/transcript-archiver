@@ -1,4 +1,4 @@
-//! Phase 2 核心验收测试：对 `tests/fixtures/hot_small.db` 的每个 session
+//! Phase 2 核心验收测试：对运行时合成 HOT 数据库的每个 session
 //! 走「Phase 1 Entry 解析 → Phase 2 去重 → 写冷单元 → 读冷单元重建 → 与源
 //! canonical 比较」全链路，断言逐 entry canonical 相等、碰撞数为 0。
 //!
@@ -16,8 +16,6 @@
 //! 到"的盲区。
 
 use std::collections::HashMap;
-use std::path::Path;
-
 use archiver::coldunit::reader::{AssembledEntry, read_cold_unit};
 use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::hot::{list_entry_ids, read_entry};
@@ -27,14 +25,7 @@ use archiver::verify::{assembled_to_canonical_value, canonical_eq, entry_to_cano
 use rusqlite::Connection;
 use serde_json::json;
 
-fn fixture_conn(name: &str) -> Connection {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(name);
-    assert!(path.exists(), "fixture {:?} 不存在", path);
-    Connection::open(&path).expect("open fixture")
-}
+mod common;
 
 fn group_entries_by_session(conn: &Connection) -> HashMap<String, Vec<Entry>> {
     let ids = list_entry_ids(conn).unwrap();
@@ -55,7 +46,9 @@ fn group_entries_by_session(conn: &Connection) -> HashMap<String, Vec<Entry>> {
 
 #[test]
 fn coldunit_roundtrip_every_session_in_hot_small_fixture_is_lossless() {
-    let conn = fixture_conn("hot_small.db");
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let fixture_path = common::create_history_fixture(fixture_dir.path(), "history.db");
+    let conn = Connection::open(fixture_path).unwrap();
     let by_session = group_entries_by_session(&conn);
     assert!(!by_session.is_empty(), "fixture 应至少含 1 个 session");
 
@@ -119,7 +112,9 @@ fn coldunit_roundtrip_every_session_in_hot_small_fixture_is_lossless() {
 
 #[test]
 fn coldunit_roundtrip_tier1_small_fixture_is_lossless() {
-    let conn = fixture_conn("tier1_small.db");
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let fixture_path = common::create_history_fixture(fixture_dir.path(), "archive.db");
+    let conn = Connection::open(fixture_path).unwrap();
     let by_session = group_entries_by_session(&conn);
     assert!(!by_session.is_empty());
 

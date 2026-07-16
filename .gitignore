@@ -3,3 +3,7 @@ exp/__pycache__/
 exp/uv.lock
 __pycache__/
 *.pyc
+
+# SQLite 数据库及 sidecar 只能存在于运行目录或 tempfile，禁止提交真实数据。
+*.db
+*.db-*

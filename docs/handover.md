@@ -495,7 +495,7 @@ archiver verify-integrity \
 - 写 ADR：CAS 边界、prefix sequence DAG、generation、冷可见性、pressure policy。
 - 定义 canonical bytes、domain-separated hash、overlay 和 semantic digest。entry/stage/generation digest 分别使用不同 domain separator 并带 digest version；格式升级不能隐式改变旧 digest 解释。
 - 定义 Rust ledger 到 V3 lifecycle 的映射：`Archiving≈cooling`、`ArchivedNotDeleted≈sealed-not-reclaimed`、`Deleted≈sealed`。物理表可在迁移期共存，但 catalog 只能有一个当前权威状态。
-- 从真实库抽取 HOT、TIER-1、两种 v2 seal 子变体和合成 v1 fixtures。
+- 在 `tempfile` 中合成 HOT、TIER-1、两种 v2 seal 子变体和 v1 fixtures；真实库只允许仓库外只读 conformance 验证，任何 SQLite 数据库均不得进入 Git。
 - 由 TS reference decoder 和 Rust decoder 分别读取同一 fixture，避免自编解码器互证。
 
 **退出条件：**格式、状态机和 API contract 经独立评审；cross-language golden 全绿。

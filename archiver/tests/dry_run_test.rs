@@ -10,9 +10,8 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 /// 构造一个含 `msg_blob`/`req_msg`/`response_sessions` 完整 schema 的
-/// 临时库（比直接复用 `tests/fixtures/hot_small.db` 更合适——那个 fixture
-/// 只有 entries_v2/entry_stages/req_aux 三表，无法覆盖 msg_blob 孤儿估算
-/// 这条断言）。
+/// 临时库包含完整的 `msg_blob`/`req_msg`/`response_sessions` schema，
+/// 覆盖 msg_blob 孤儿估算断言。
 fn make_full_schema_db(dir: &Path, name: &str) -> std::path::PathBuf {
     let path = dir.join(name);
     let conn = Connection::open(&path).unwrap();

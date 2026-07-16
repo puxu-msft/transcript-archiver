@@ -28,11 +28,11 @@ Spec/Plan 定稿,Phase 0-5 实现 + 终审收尾 3 项(AC7 接通/幂等窗口/A
 
 | Phase | 内容 | 状态 |
 |---|---|---|
-| 0 | 脚手架 + 只读 fixture 抽取 + status CLI | ✅ 完成核实 |
+| 0 | 脚手架 + 运行时合成 fixture + status CLI | ✅ 完成核实 |
 | 1 | HOT/legacy 解析 + 无损往返 + rmp-serde 数值 spike | ✅ 完成(spike 保真,不启用 arbitrary_precision) |
 | 2 | 去重核 + 冷单元格式(object 池分块 + manifest 分块压缩 + sse 列式 + 易失标记无损归一) | ✅ 完成 + 复核修 blocker + 闭合确认。聚合压缩比 26.85×,碰撞 0 |
 | 3 | 强制校验闸门 + 删源四闸门 + msg_blob 孤儿 GC + response_sessions 清理 + 增量回收 | ✅ 完成(worktree 并行) |
-| 4 | TIER-1/2 seal 读适配(v1 合成/v2 真实 golden)+ 跨层分裂 session 合并 | ✅ 完成(worktree 并行) |
+| 4 | TIER-1/2 seal 读适配（各布局合成测试 + 仓库外真实验证）+ 跨层分裂 session 合并 | ✅ 完成(worktree 并行) |
 | 合并 | Phase 3/4 合并到 main(b9f6b00)+ 合并态复核 | ✅ 0 blocker,据此扩写 Phase 5 |
 | 5 | A 多源 verify / B 分裂枚举器 / C 跨层删除+seal 回收 / D run_archive 性能 / E ledger+幂等+可观测 + 2 minor + clippy 零基线 + AC5 端到端基准 | ✅ 主体完成 |
 | 收尾 | 终审暴露的 3 项 | 🔄 **进行中(见下)** |

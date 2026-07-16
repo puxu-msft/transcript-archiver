@@ -24,8 +24,8 @@
 //! 无损重建」两不误（对应 spec §FR2 的 overlay 机制，plan.md §5.1 的
 //! `manifest_ref.overlay_msgpack` 字段即持久化这个 overlay）。
 //!
-//! 剥离范围核实：Phase 2 开工前已在真实 fixture（`tests/fixtures/
-//! hot_small.db`）上核实过，`request_group` 展开出的全部 payload 里唯一
+//! 剥离范围核实：Phase 2 开工前曾在只读真实数据样本上核实，
+//! `request_group` 展开出的全部 payload 里唯一
 //! 出现的易失标记就是 `cache_control`（`ephemeral` 未出现，但沿用
 //! `normalize-message.ts` 的防御性设计——万一未来出现 `ephemeral` 独立
 //! 字段也一并剥离），未发现其它同类逐轮漂移字段，因此保持

@@ -5,6 +5,7 @@
 ## 环境与数据(硬约束,踩过坑)
 
 - **权威上游源码是 `/home/xp/src/copilot-api-js`**,**不是** `/home/xp/src/refs/caozhiyuan-copilot-api`(那是无关的第三方 fork)。读 schema/序列化/seal 格式/normalize 逻辑一律以 copilot-api-js 为准。
+- **任何 SQLite 数据库及 sidecar 都绝不能进入 Git**,包括真实、裁剪或运行时生成的 `history.db`、`archive.db`、seal、fixture/golden。常规测试必须在 `tempfile` 中运行时合成；真实 seal 只允许通过仓库外路径做只读验证。仓库用 `.gitignore` + `repository_hygiene_test` 双重拦截 `*.db`/`*.db-*`。
 - **本机内存有限(31GB)、历史多次 OOM**。跑重实验/基准/归档务必:流式 + 串行(或低并行)+ 内存守卫(可用内存跌破阈值就杀)。**单 session 峰值内存可达 10GB**(大 seal 解压列 2.7GB + 去重表)。并行 `--jobs` 默认 min(核,4),大 session 多时调低到 2-3,别无脑打满 16 核否则 OOM。
 - **copilot-api 服务在线运行、持续写 `history.db`(WAL 模式)**。归档器**全程只读源库**(`mode=ro` + `query_only=1`),删除只走事务;删源写连接必须设 `busy_timeout`(等 live 服务的写锁间隙),否则 `database is locked` 直接失败。删除测试只对拷贝/tempdir 跑,**绝不对真实文件写/删**。
 

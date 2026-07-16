@@ -1,4 +1,4 @@
-//! Phase 1 核心验收测试：对 `tests/fixtures/hot_small.db` 里的每个 entry
+//! Phase 1 核心验收测试：对运行时合成 HOT 数据库里的每个 entry
 //! 做「解析到 Entry → 再转回 JSON」vs「原始 blob 独立解压解析」的 canonical
 //! 比较，验证 HOT 读取路径（`db::hot::read_entry`）无损。
 //!
@@ -15,14 +15,7 @@ use archiver::db::hot::read_entry;
 use rusqlite::Connection;
 use serde_json::Value;
 
-fn fixture_conn(name: &str) -> Connection {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(name);
-    assert!(path.exists(), "fixture {:?} 不存在", path);
-    Connection::open(&path).expect("open fixture readonly-ish for test")
-}
+mod common;
 
 /// 独立实现的最小解压：不复用 `src/db/codec.rs`，只看 magic bytes 分派。
 fn independent_decompress(blob: &[u8]) -> Value {
@@ -93,7 +86,9 @@ fn independent_read_stage_set(conn: &Connection, entry_id: &str) -> BTreeSet<Sta
 
 #[test]
 fn hot_small_fixture_every_entry_roundtrips_losslessly() {
-    let conn = fixture_conn("hot_small.db");
+    let dir = tempfile::tempdir().unwrap();
+    let path = common::create_history_fixture(dir.path(), "history.db");
+    let conn = Connection::open(path).unwrap();
 
     let mut stmt = conn
         .prepare("SELECT id FROM entries_v2 ORDER BY id")
@@ -144,7 +139,7 @@ fn hot_small_fixture_every_entry_roundtrips_losslessly() {
         checked += 1;
     }
 
-    println!("hot_small.db: 已核对 {checked} 个 entry 的无损往返");
+    println!("合成 HOT 数据库：已核对 {checked} 个 entry 的无损往返");
 }
 
 /// **人工合成 legacy fixture**（Phase 0 已发现现网 HOT/TIER-1 抽样都没有
@@ -257,7 +252,9 @@ fn synthetic_legacy_head_only_entry_roundtrips_losslessly_and_is_flagged_legacy(
 
 #[test]
 fn tier1_small_fixture_every_entry_roundtrips_losslessly() {
-    let conn = fixture_conn("tier1_small.db");
+    let dir = tempfile::tempdir().unwrap();
+    let path = common::create_history_fixture(dir.path(), "archive.db");
+    let conn = Connection::open(path).unwrap();
     let mut stmt = conn
         .prepare("SELECT id FROM entries_v2 ORDER BY id")
         .unwrap();

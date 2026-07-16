@@ -160,4 +160,4 @@ copilot-api-js 已有一套 TS 内置降温归档（默认启用，`historyArchi
 - **R2 大库内存**：单 session 去重表/object 池/列式缓冲须流式增量，严控峰值（已多次 OOM 教训）。见 NFR2。
 - **R3 schema 漂移**：`entries_v2` 多次加列；归档器对未知列鲁棒（透传进 skeleton），勿丢字段。
 - **R4 误删（唯一副本）**：删除不可逆，四闸门（含冷单元已落持久存储）+ ledger 状态机把关。
-- **R5 遗留数据切换**：TS 分层已产出 `archive.db`（~8.7GB, TIER-1）+ `archive-t2-*.db`（TIER-2 seal），且约 24% session 已被分裂在 HOT/TIER-1 两处、部分 session 仅存于 TIER-2 seal。**已决策吸收三层（D4/FR7）**：归档器读适配 + 分裂合并 + 统一重归档。风险转为「TIER-2 seal 读适配层须正确反序列化 v1/v2 格式」——须以真实 seal 文件做 golden 测试；切换期要求 TS 分层先停（FR6）以冻结遗留集合。
+- **R5 遗留数据切换**：TS 分层已产出 `archive.db`（~8.7GB, TIER-1）+ `archive-t2-*.db`（TIER-2 seal），且约 24% session 已被分裂在 HOT/TIER-1 两处、部分 session 仅存于 TIER-2 seal。**已决策吸收三层（D4/FR7）**：归档器读适配 + 分裂合并 + 统一重归档。TIER-2 seal 读适配层须正确反序列化 v1/v2 格式；常规测试运行时合成各布局，真实 seal 兼容性必须在仓库外只读验证，任何真实或裁剪 SQLite 数据库都不得进入 Git。切换期要求 TS 分层先停（FR6）以冻结遗留集合。

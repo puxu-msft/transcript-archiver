@@ -4,6 +4,8 @@
 
 > 编排说明（写给主会话自己，非提示词内容）：由谁执行（本会话 inline / 新会话 / subagent）是主会话的编排决策，以下提示词按「假设执行者拿到一个干净上下文」的方式撰写，可原样复制给任意执行主体。
 
+> **测试数据政策修订（2026-07-16）**：以下提示词中的数据库 fixture 一律指 `tempfile` 中运行时生成的合成 SQLite。禁止把真实、裁剪或生成的 `*.db`/sidecar 放入 Git。真实 seal 只允许通过 `ARCHIVER_REAL_SEAL_DIR` 在仓库外只读验证；若后文旧措辞与本条冲突，以本条为准。
+
 ---
 
 ## 通用背景（每份提示词都应包含，以下为可直接复制的背景块）
@@ -26,6 +28,7 @@
 - 内存严格受限：所有涉及大数据的步骤必须流式/增量/内存有界（部署机内存有限，本项目历史多次 OOM）。
 - 无损校验强制、不可关闭：任何删除源数据的操作前必须先过 canonical 比对校验。
 - 删除是危险操作：只在拷贝/fixture 上测试删除路径，绝不对真实 history.db 跑删除测试；任何 rm/DROP/DELETE 语句涉及真实数据文件时，先跟用户确认。
+- 测试数据不得入库：任何真实、裁剪或生成的 SQLite 数据库及 sidecar 均不得提交到 Git；常规测试必须在 tempfile 中运行时合成。
 - TDD：先写失败测试，再实现，测试转绿。测试要覆盖 plan.md 对应 Phase 章节里列出的每一条 TDD 步骤，不要自行减项。
 - 严禁凭记忆锁定 crate 版本号，用 cargo add 拉取最新稳定版。
 - 完成 Phase 后：更新 plan.md 对应 Phase 的状态（若 plan.md 有状态字段则勾选/标注完成），commit 时用 Conventional Commits 格式（如 feat(archiver): phase 1 hot entry parsing + lossless roundtrip）。
@@ -44,17 +47,13 @@
 具体交付：
 1. 在 /home/xp/src/zip-copilot-api/archiver/ 下用 `cargo init --lib`（或 lib+bin 双 target）建立 crate，Cargo.toml 按 plan.md §1 的依赖清单用 `cargo add` 逐个拉取最新稳定版（不要手写版本号）。
 2. 实现 src/db/connection.rs（只读 rusqlite 连接封装）+ src/cli.rs 的 `status` 子命令 + src/main.rs 入口。
-3. 写一次性、不进 crate 的 fixture 抽取脚本（Python 或 shell + sqlite3 CLI 均可），从以下真实文件只读抽取小型 fixture：
-   - ~/.local/share/copilot-api/history.db → tests/fixtures/hot_small.db（2-3 个中小 session，含至少一个 legacy 无 stage 行的 entry）
-   - ~/.local/share/copilot-api/archive.db → tests/fixtures/tier1_small.db（若存在未 compact 的 tier-1 session）
-   - ~/.local/share/copilot-api/archive-t2-*.db（3 个真实文件）→ tests/golden/ 直接只读拷贝
-   - ~/.local/share/copilot-api/archive-000{1..7}.db（v1 遗留格式真实实例）→ tests/golden/ 直接只读拷贝
-   所有抽取脚本必须用 `mode=ro` URI 打开源库，不做任何写操作。抽取后请再三确认没有修改任何源文件（可用 mtime/hash 核对）。
-4. 先写失败测试 tests/scaffold_test.rs，再实现让它转绿；补损坏文件/不存在文件的错误处理测试。
+3. 在 `tests/common/mod.rs` 实现运行时合成 fixture builder：覆盖 HOT/TIER-1 完整标量列、gzip/zstd、`request_group`、aux facet，以及 v1 chunk、v2 separate-index、v2 Embedded seal 布局；产物只能写入 `tempfile`。
+4. 在仓库根 `.gitignore` 拒绝 `*.db` 与 `*.db-*`，并用 `git ls-files` 测试确保没有数据库被跟踪。真实 seal 手动验证只能读取 `ARCHIVER_REAL_SEAL_DIR` 指向的仓库外目录。
+5. 先写失败测试 tests/scaffold_test.rs，再实现让它转绿；补损坏文件/不存在文件的错误处理测试。
 
-验收：cargo test 全绿；CLI 能对 fixture 跑通 status；源库文件未被修改（这是本任务最需要小心的一点，涉及真实数据文件的只读操作，宁可多确认几遍）。
+验收：cargo test 全绿；CLI 能对合成 fixture 跑通 status；`git ls-files '*.db' '*.db-*'` 为空。
 
-完成后向主会话汇报：fixture 文件清单（路径+大小）、CLI 用法、任何遇到的 schema 版本差异（R3 schema 漂移）。
+完成后向主会话汇报：合成 fixture 覆盖的格式清单、CLI 用法、任何遇到的 schema 版本差异（R3 schema 漂移）。
 ```
 
 ---
@@ -64,7 +63,7 @@
 ```
 [通用背景块，见上]
 
-前置：Phase 0 已完成，tests/fixtures/hot_small.db 等已就绪。
+前置：Phase 0 已完成，运行时合成 fixture builder 已就绪。
 
 本次任务：执行 plan.md §4「Phase 1」。
 
@@ -73,13 +72,13 @@
 2. src/model/entry.rs + src/model/message.rs：定义 Entry/StagePayload 等内部表示，未识别字段一律透传进 extra 字段，不硬编码丢弃任何列。
 3. src/normalize.rs：先只做 JSON canonicalize（用 serde_json::Value 天然的 BTreeMap 排序 + array 顺序保留特性，不必手写 canon 函数）。
 4. src/verify.rs：先写最小版——两个 serde_json::Value 的 canonical 比较。
-5. 严格按 TDD：先写 tests/hot_roundtrip_test.rs（对 fixture 每个 entry 做「解析→再序列化」vs「原始 blob 直接解析」的 canonical 比较），此时必然失败，再实现到转绿。
+5. 严格按 TDD：先写 tests/hot_roundtrip_test.rs（对合成 fixture 每个 entry 做「解析→再序列化」vs「原始 blob 独立解压」的 canonical 比较），此时必然失败，再实现到转绿。
 6. 边界 fixture 测试：tests/fixtures/edge_cases.json（大整数、-0、组合 Unicode NFC/NFD），断言往返后类型/形式保持不变、不做归一化。
 7. **关键 spike**：写 tests/msgpack_numeric_spike_test.rs，验证 rmp-serde 对 serde_json::Value 的 transcode 在数值边界上是否保真（1 vs 1.0、超大整数）。若发现精度退化，必须在本阶段内确定缓解方案（例如换用 rmpv 手工控制 int 变体，或大整数走字符串包装）并记录结论，不要把已知 bug 带进 Phase 2。
 
 验收：cargo test 全绿；边界 fixture 全部通过；spike 结论明确（无问题，或已给出缓解方案）。
 
-完成后向主会话汇报：spike 结论（是否需要缓解方案）、Entry 模型的字段设计要点、任何在真实 fixture 里发现的 schema 意外（未预料到的字段/stage 类型）。
+完成后向主会话汇报：spike 结论（是否需要缓解方案）、Entry 模型的字段设计要点、合成 fixture 覆盖的字段/stage 类型。
 ```
 
 ---
@@ -125,7 +124,7 @@
 
 本次任务：执行 plan.md §6「Phase 3」。
 
-**安全红线（务必遵守）**：所有删除相关测试只对 tests/fixtures 里的拷贝跑，绝不对 ~/.local/share/copilot-api/history.db 等真实文件执行任何 DELETE/DROP/VACUUM。如需真实数据验证 dry-run 之类的只读操作，可以对真实文件跑，但任何写/删操作前必须先复制到临时目录。
+**安全红线（务必遵守）**：所有删除相关测试只对 `tempfile` 临时目录中的运行时合成数据库执行，绝不对 ~/.local/share/copilot-api/history.db 等真实文件执行任何 DELETE/DROP/VACUUM。如需真实数据验证，只允许执行不会改变文件的只读操作。
 
 具体交付（严格按 plan.md §6 的 TDD 步骤）：
 1. src/session_select.rs — 冷却谓词 + session-atomic 批选择，镜像 copilot-api-js tier1-migrate.ts 的 coldSessionAtomicIds 语义。**关键不变量（blocker，务必实现）**：session 选择域**必须排除任何在 TIER-1（archive.db 的 entries_v2/tier1_locator）或 TIER-2（archive-t2-*.db）仍有该 session_id 记录的分裂 session**（约 24% session 属此类），用一次 NOT EXISTS 跨库查询排除，把它们完全让渡给 Phase 4 的合并管线。否则：Phase 3 会把分裂 session 的 HOT 半部当「完整 session」选中，canonical 校验只验这半必然通过，然后不可逆删除 HOT 源，导致该 session 永久不完整（静默数据损坏，违反 G5/FR7）。必须写 tests/session_select_exclude_split_test.rs 断言分裂 session 不被选中。
@@ -158,7 +157,7 @@
 1. src/db/tier1.rs — TIER-1 直读分支（复用 Phase 1 的 HOT 读逻辑，schema 相同，不要重复实现）+ tier1_locator 分支判断。
 2. src/db/seal_reader.rs — TIER-1/TIER-2 共用的列式 seal 读适配层，需同时支持 v1（100-entry chunk，sealed_chunk 表）与 v2（columnar，sealed_column/sealed_meta 表）两种真实格式。
 3. src/merge.rs — 跨 HOT/TIER-1 分裂 session 合并，合并发生在去重之前（不要先分别去重两半再拼接，那样会丢失跨边界去重机会）。
-4. 用 Phase 0 抽取的真实 golden fixture（tests/golden/archive-t2-*.db 为 v2、tests/golden/archive-000{1..7}.db 为 v1）做 golden 测试。v2 若无法与 HOT 侧数据强比对（HOT 侧已被 TS 级联删除），退化为「结构完整、类型正确、无 panic + 人工抽查」的弱校验，并在代码注释/汇报里明确记录这一限制（呼应 spec R5 与 head2head-findings 的已知方法学局限）。
+4. 常规测试在 `tempfile` 中分别合成 v1 chunk、v2 separate-index、v2 Embedded 布局并断言已知字段；另提供默认忽略的仓库外真实 seal 测试，要求 `ARCHIVER_REAL_SEAL_DIR`，不得复制真实数据库进仓库。
 5. tests/session_merge_test.rs — 构造人为分裂 session fixture，断言合并后 entry 集合=并集、无重无漏、经去重管线产出的冷单元回读语义正确。
 6. 吸收后回收：断言原遗留文件在校验通过后可复用 Phase 3 同一套四闸门回收（不要另起一套删除逻辑）。
 
@@ -166,7 +165,7 @@
 
 验收：AC7（TIER-1/TIER-2 无损重归档；跨层分裂 session 合并正确；吸收后遗留文件可回收）。
 
-完成后向主会话汇报：v1/v2 golden 测试的具体覆盖情况与局限、session 合并的实现方式、是否发现现网真实 archive-t2-*.db 里有本计划未预料到的字段/结构。
+完成后向主会话汇报：v1/v2 合成测试与仓库外真实验证的具体覆盖和局限、session 合并方式、真实 seal 中发现的未预料字段/结构。
 ```
 
 ---

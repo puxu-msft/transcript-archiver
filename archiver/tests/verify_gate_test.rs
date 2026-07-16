@@ -1,40 +1,21 @@
 //! FR4 强制校验闸门集成测试：人为构造一个「验证会失败」的场景（篡改冷
 //! 单元内容），断言：校验失败 → 不删除源 → 返回明确错误（不是静默跳过）。
 
-use std::path::Path;
-
 use archiver::coldunit::writer::write_cold_unit;
 use archiver::db::hot::{list_entry_ids, read_entry};
 use archiver::delete::{DeleteError, delete_session};
 use archiver::ledger::SourceTier;
 use rusqlite::Connection;
 
-fn fixture_conn(name: &str) -> Connection {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(name);
-    Connection::open(&path).expect("open fixture")
-}
-
-/// 复制 fixture 到临时目录（危险操作红线：所有会被写/删的库只对拷贝跑）。
-fn copy_fixture_to_tempdir(fixture_name: &str, dir: &Path) -> std::path::PathBuf {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(fixture_name);
-    let dst = dir.join(fixture_name);
-    std::fs::copy(&src, &dst).unwrap();
-    dst
-}
+mod common;
 
 #[test]
 fn verify_gate_rejects_tampered_cold_unit_and_source_stays_intact() {
     let dir = tempfile::tempdir().unwrap();
-    let hot_copy_path = copy_fixture_to_tempdir("hot_small.db", dir.path());
+    let hot_copy_path = common::create_history_fixture(dir.path(), "history.db");
 
-    // 挑 fixture 里的第一个 session，写一个正常的冷单元。
-    let read_conn = fixture_conn("hot_small.db");
+    // 挑合成数据库里的第一个 session，写一个正常的冷单元。
+    let read_conn = Connection::open(&hot_copy_path).unwrap();
     let ids = list_entry_ids(&read_conn).unwrap();
     let first_entry = read_entry(&read_conn, &ids[0]).unwrap();
     let session_id = first_entry.session_id.clone().unwrap();

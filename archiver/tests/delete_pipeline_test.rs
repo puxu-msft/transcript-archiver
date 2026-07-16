@@ -24,20 +24,16 @@ use archiver::model::Entry;
 use archiver::verify::verify_cold_unit_against_source;
 use rusqlite::Connection;
 
-/// 复制 `hot_small.db` 到临时目录，并补齐 `req_msg`/`msg_blob`/
-/// `response_sessions` 三张 fixture 里没有的表（真实 `history.db` 有，
-/// 精简 fixture 为了小体积没建），再插入一批与 fixture 真实 entry 挂钩的
+mod common;
+
+/// 创建运行时合成 HOT 库，并补齐 `req_msg`/`msg_blob`/
+/// `response_sessions` 三张基础 fixture 没有的表，再插入一批与 entry 挂钩的
 /// 合成行，覆盖孤儿 GC 的断言路径。同时激活 `auto_vacuum=INCREMENTAL`
 /// 并跑一次 `VACUUM` 使其对既有文件生效（镜像 `connection.ts` 的
 /// `maybeVacuumOnStartup` 行为——现网库已经历过这一步，测试 fixture 需要
 /// 显式补一次，否则后续 `incremental_vacuum` 是 no-op）。
 fn setup_writable_copy(dir: &Path) -> std::path::PathBuf {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("hot_small.db");
-    let dst = dir.join("history_copy.db");
-    std::fs::copy(&src, &dst).unwrap();
+    let dst = common::create_history_fixture(dir, "history_copy.db");
 
     let conn = Connection::open(&dst).unwrap();
     conn.execute_batch(

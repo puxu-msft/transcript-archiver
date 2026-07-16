@@ -1,36 +1,15 @@
-//! seal 读适配层 golden 测试：v2（真实 `archive-t2-*.db`）。
+//! seal 读适配层 v2 集成测试。
 //!
-//! **v2 golden 测试的已知局限（plan.md §7 明确要求记录，呼应 spec R5）**：
-//! Phase 0 已实测确认，现网 3 个 `archive-t2-*.db` 对应的 session 在
-//! HOT/TIER-1 侧均已无残留数据（TS 系统吸收/seal 后原始行已被级联
-//! 删除——这是 tier2-seal.ts 的正常语义："seal 后 tier-1 源行同事务内
-//! 删除"，而非 bug）。因此本测试**无法**做「seal 读出内容 vs HOT/TIER-1
-//! 原始数据」的强 canonical 比对，退化为：
-//! 1. 结构完整性：`entryIds`/`count` 与实际读出的 entry 数吻合。
-//! 2. 类型正确性：读出的每个 entry 都能被 `seal_entry_json_to_model`
-//!    转换成 `Entry`，且抽取出的 stage/scalars 字段类型合理（不是
-//!    panic/静默丢空）。
-//! 3. 无 panic：对全部真实 entry 跑一遍读取 + 转换，任何 panic 都会让
-//!    测试失败。
-//! 4. 人工抽查：断言至少一个已知字段（如 `model.resolved`、
-//!    `clientRequest.messages` 的存在性/长度）与源文件内容匹配（本文件
-//!    头部已用 Python 脚本核实过这些值，见测试内注释）。
-//!
-//! **文件体量分层（Phase 4 实测发现）**：3 个真实 `archive-t2-*.db` 里
-//! 有 2 个的 `attempts` 列压缩后仅几 MB、解压后却达 **2.7~2.9GB**
-//! （LDM windowLog=24 高度折叠，见 `seal_reader::MAX_COLUMN_SCAN_BYTES`
-//! 注释）——`serde_json` 在 debug build 下解析这个量级要数分钟，不适合
-//! 放进常规 `cargo test`（会拖慢每次反馈循环）。故：
-//! - 常规 `cargo test` 只覆盖最小文件（14 entry，秒级）。
-//! - 两个大文件的完整读取挪进 `#[ignore]` 的一次性重型基准（与
-//!   `tests/top3_sessions_benchmark.rs` 同一取舍），手动执行
-//!   `cargo test --release --test seal_reader_v2_golden_test -- --ignored`
-//!   运行（release build 下每个约数十秒，已验证通过）。
+//! 常规测试只使用运行时写入 `tempfile` 的合成 SQLite，仓库不得包含任何
+//! 真实 `history.db`、`archive.db` 或 seal 数据库。真实上游格式的人工
+//! 回归通过忽略测试读取 `ARCHIVER_REAL_SEAL_DIR` 指向的仓库外目录。
 
 use archiver::db::seal_reader::{
     read_all_sealed_entries, read_v2_entry_ids, seal_entry_json_to_model,
 };
 use rusqlite::Connection;
+
+mod common;
 
 fn open_ro(path: &std::path::Path) -> Connection {
     Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -72,51 +51,57 @@ fn assert_structural_and_type_correct(
 }
 
 #[test]
-fn seal_reader_v2_golden_structural_and_no_panic_small_file() {
-    let path =
-        std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
-    assert!(path.exists(), "golden 文件缺失: {}", path.display());
-    let conn = open_ro(path);
-    assert_structural_and_type_correct(&conn, path, 14);
+fn seal_reader_v2_synthetic_structural_and_no_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = common::create_separate_idx_seal_fixture(dir.path(), common::SYNTHETIC_SEAL_FILE);
+    let conn = open_ro(&path);
+    assert_structural_and_type_correct(&conn, &path, 3);
 }
 
-/// **一次性重型 golden 基准（默认 `#[ignore]`）**：另外两个真实文件
-/// （729 / 1381 entry，`attempts` 列解压后 2.7~2.9GB），手动执行
-/// `cargo test --release --test seal_reader_v2_golden_test -- --ignored`
-/// 验证。
+/// 仓库外真实 seal 回归。调用者必须显式提供只读数据目录，避免真实数据库
+/// 再次进入 Git。该测试不修改源文件。
 #[test]
-#[ignore = "一次性重型 golden 基准（数 GB 解压量级），手动执行 cargo test --release -- --ignored 运行"]
-fn seal_reader_v2_golden_structural_and_no_panic_heavy_files() {
-    for (filename, expected_count) in [
-        ("archive-t2-62bb32d1-b0da-4c90-b7e8-e13b9a958dca.db", 729),
-        ("archive-t2-7a99eb70-2a38-46f6-90fe-c6c9b3c41e28.db", 1381),
-    ] {
-        let path = std::path::Path::new("tests/golden").join(filename);
-        assert!(path.exists(), "golden 文件缺失: {}", path.display());
+#[ignore = "需要设置 ARCHIVER_REAL_SEAL_DIR，且可能解压数 GB 数据"]
+fn seal_reader_v2_external_real_seals_structural_and_no_panic() {
+    let dir = std::env::var_os("ARCHIVER_REAL_SEAL_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("运行忽略测试前必须设置 ARCHIVER_REAL_SEAL_DIR");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&dir).expect("读取 ARCHIVER_REAL_SEAL_DIR 失败") {
+        let path = entry.unwrap().path();
+        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !filename.starts_with("archive-t2-") || path.extension().and_then(|ext| ext.to_str()) != Some("db") {
+            continue;
+        }
         let conn = open_ro(&path);
+        let expected_count = read_v2_entry_ids(&conn, path.to_str().unwrap())
+            .expect("读取真实 seal entryIds 失败")
+            .len();
+        assert!(expected_count > 0, "真实 seal 不应为空: {}", path.display());
         assert_structural_and_type_correct(&conn, &path, expected_count);
+        checked += 1;
     }
+    assert!(checked > 0, "ARCHIVER_REAL_SEAL_DIR 中没有 archive-t2-*.db");
 }
 
 #[test]
-fn seal_reader_v2_golden_spot_check_known_field_values() {
-    // 人工抽查（Phase 4 用 Python 脚本核实过的已知值）：
-    // archive-t2-16e7d83e-*.db 的第一个 entry model.resolved 应是
-    // "claude-opus-4.8"，且 clientRequest.messages 非空。
-    let path =
-        std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
-    let conn = open_ro(path);
+fn seal_reader_v2_synthetic_spot_check_known_field_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = common::create_separate_idx_seal_fixture(dir.path(), common::SYNTHETIC_SEAL_FILE);
+    let conn = open_ro(&path);
     let entries = read_all_sealed_entries(&conn, path.to_str().unwrap()).unwrap();
     assert!(!entries.is_empty());
 
     let first = &entries[0];
-    assert_eq!(first.id, "req_1783851624939_46");
+    assert_eq!(first.id, "synthetic-sealed-entry-0");
 
     let model = first.scalars.get("model").expect("model 标量应存在");
     assert_eq!(
         model.get("resolved").and_then(|v| v.as_str()),
-        Some("claude-opus-4.8"),
-        "人工核实值：model.resolved 应为 claude-opus-4.8"
+        Some("claude-synthetic"),
+        "合成地面真值：model.resolved 应为 claude-synthetic"
     );
 
     let client_request_stage = first
@@ -138,10 +123,10 @@ fn seal_reader_v2_golden_spot_check_known_field_values() {
 /// 补充覆盖：直接用 `seal_entry_json_to_model` 转换真实 JSON（不经过
 /// `read_all_sealed_entries` 的 entryIds 遍历路径），确认类型转换稳健。
 #[test]
-fn seal_entry_json_to_model_handles_real_seal_shapes_without_panicking() {
-    let path =
-        std::path::Path::new("tests/golden/archive-t2-16e7d83e-6fbd-4ec6-82eb-34b51b037942.db");
-    let conn = open_ro(path);
+fn seal_entry_json_to_model_handles_synthetic_seal_shapes_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = common::create_separate_idx_seal_fixture(dir.path(), common::SYNTHETIC_SEAL_FILE);
+    let conn = open_ro(&path);
     let entries = read_all_sealed_entries(&conn, path.to_str().unwrap()).unwrap();
     for entry in &entries {
         // Entry 已经是模型转换后的结果；此处再验证一次 round-trip 幂等性：

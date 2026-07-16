@@ -59,9 +59,8 @@ pub struct Tier1Locator {
 /// 查询 `tier1_locator` 表，看该 entry 是否已被 compact 搬到独立 seal
 /// 文件里。返回 `None` 表示未 compact（应走 `entry_stages` 直读分支）。
 ///
-/// **表不存在时的处理**：某些 TIER-1 `archive.db`（尤其是尚未跑过
-/// `tier1-compact` 的实例，如 Phase 0 抽取的 `tests/fixtures/
-/// tier1_small.db`）可能压根没有 `tier1_locator` 表——这不是错误，而是
+/// **表不存在时的处理**：某些尚未跑过 `tier1-compact` 的 TIER-1
+/// `archive.db` 可能压根没有 `tier1_locator` 表——这不是错误，而是
 /// "从未 compact 过"的正常状态，一律按"未命中"处理（走直读分支）。
 pub fn lookup_locator(
     conn: &Connection,

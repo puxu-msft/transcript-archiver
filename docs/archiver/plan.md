@@ -8,6 +8,8 @@
 
 > **2026-07-16 内存验收修订**：本文历史段落中的“≤4GB RSS”是旧 AC5 口径，已由 spec 的运行时压力守卫取代。现行标准组合 MemAvailable、cgroup v2 余量和 memory PSI，elevated 自动降载/清缓存，critical 安全中止且不删源；RSS 仅记录，不设跨机器固定 GiB 上限。
 
+> **2026-07-16 测试数据修订**：任何 `history.db`、`archive.db`、seal SQLite 及 sidecar 都禁止进入 Git，包括裁剪后的“fixture”或“golden”。下文早期阶段中把真实数据库复制进 `tests/fixtures`/`tests/golden` 的历史做法已废止。常规测试统一在 `tempfile` 中运行时合成数据库；真实格式回归只能由忽略测试通过 `ARCHIVER_REAL_SEAL_DIR` 显式读取仓库外只读目录。
+
 ## 0. 阅读现状后的关键澄清（非 gating，仅记录供实现参考）
 
 在读 `copilot-api-js` 源码后发现两处 spec 未展开的实现细节，记录在此，均**不改变 spec 的目标/验收边界**，只是 FR7「TIER-1 读取」的具体子情形：
@@ -54,8 +56,8 @@ archiver/
     merge.rs                   # 跨 HOT/TIER-1 分裂 session 合并（FR7）
     delete.rs                  # 四闸门删除 + msg_blob 孤儿 GC + response_sessions 处置 + VACUUM（FR5）
   tests/
-    fixtures/                  # 从真实库安全抽取的小型只读 sqlite 拷贝 + 边界 fixture
-    golden/                    # 真实 archive-t2-*.db / archive.db 的只读拷贝，供 seal 读适配层做 golden 测试
+    common/                    # 运行时合成 HOT/TIER-1/seal SQLite 的测试辅助
+    fixtures/                  # 仅允许非数据库边界数据，例如 JSON
     integration_*.rs
   benches/                     # 可选：内存峰值/耗时基准（NFR2/AC5）
 ```
@@ -99,20 +101,19 @@ archiver/
 
 ## 3. Phase 0 — Crate 脚手架 + 只读探测 CLI
 
-**状态：已完成**（2026-07-15）。crate 位于 `archiver/`；`cargo build`/`cargo test` 全绿；CLI `archiver status --db <path>` 已对 `tests/fixtures/{hot_small,tier1_small}.db` 跑通；真实源库（`archive.db`、`archive-t2-*.db`、`archive-000{1..7}.db`）抽取前后 mtime/size 逐一核对一致（`history.db` 因服务进程持续在线写入而 mtime/size 变化，与本次只读抽取操作无关，已用只读连接 + 抽取前后快照方式确认脚本本身未写入）。**发现一处 R3 schema 认知偏差**：kick-off 假设 `archive-0001..0007.db` 是「v1 chunk 格式」（`sealed_chunk` 表），但实测这 7 个文件的表结构与 `archive-t2-*.db` 完全相同（`sealed_meta`+`sealed_column`，`meta.format=2`），即现网**没有真正的 v1 `sealed_chunk` 格式实例**——v1 读适配层（Phase 4）无法用现网数据做 golden 测试，需人工合成 fixture 覆盖，已记入下方风险供 Phase 4 执行者知悉。详见 Phase 0 交付报告（commit message + 本节）。
+**状态：已完成**（2026-07-15；测试数据策略于 2026-07-16 修订）。crate 位于 `archiver/`；`cargo build`/`cargo test` 全绿；CLI `status` 现对 `tempfile` 中运行时生成的 HOT/TIER-1 合成数据库测试。历史真实数据探测发现 `archive-0001..0007.db` 不是上游 v1 `sealed_chunk`，而是 `sealed_meta`+`sealed_column` 的 Embedded v2 子布局；该事实保留，但当时复制进 Git 的数据库已全部移除。
 
 **目标**：建立可编译、可测试的项目骨架；提供一个只读 CLI 子命令，能安全地对着 HOT/TIER-1/TIER-2 文件的**只读拷贝**跑基本统计（session 数、entry 数、各 stage 字节数），验证 rusqlite 连接、PRAGMA、依赖打通。
 
-**涉及文件**：`archiver/Cargo.toml`、`src/main.rs`、`src/cli.rs`、`src/config.rs`、`src/db/connection.rs`、`tests/fixtures/`（准备小型只读拷贝的脚本，见下）。
+**涉及文件**：`archiver/Cargo.toml`、`src/main.rs`、`src/cli.rs`、`src/config.rs`、`src/db/connection.rs`、`tests/common/mod.rs`。
 
-**准备安全 fixture 的前置步骤**（必须先做，且是**只读**操作）：
-- 写一个一次性脚本（Python 或 sqlite3 CLI 均可，不进 crate）：用 `ATTACH DATABASE ... AS src`（只读 URI `mode=ro`）+ 按 `session_id` 选 2–3 个中小 session，把相关行 `INSERT INTO`（新建的空 sqlite 文件）导出，生成 `tests/fixtures/hot_small.db`、`tests/fixtures/hot_legacy.db`（含至少一个 legacy 无 stage 行的 entry）。
-- 同法对现网 `archive.db` 抽取一个小 TIER-1 session（含 `tier1_locator` 命中与未命中两种）到 `tests/fixtures/tier1_small.db` + 对应的 `archive-t1-*.db`（如果现网有已 compact 的 session；若没有，Phase 4 再补）。
-- 现网已存在 3 个真实 `archive-t2-*.db`（`~/.local/share/copilot-api/archive-t2-{16e7d83e,62bb32d1,7a99eb70}*.db`），**直接只读拷贝**（不缩减，体积可控，1.3–21MB）进 `tests/golden/`，作为 Phase 4 的 seal 读适配层 golden 测试输入（R5 要求的「真实 seal 文件」）。
-- 所有生成脚本必须显式 `mode=ro` 打开源库，不做任何写操作；产物用 `git add`（若不算太大）或至少记录生成命令，便于复现。
+**测试 fixture 规则**：
+- `tests/common/mod.rs` 独立实现最小 HOT/TIER-1 schema、gzip/zstd stage、`request_group`、aux facet 及两种 v2 seal 列布局，所有 SQLite 只写入 `tempfile`。
+- 真实数据只允许仓库外只读验证，禁止复制、裁剪、编码后提交到 Git。真实 seal 手动回归使用 `ARCHIVER_REAL_SEAL_DIR`，默认测试不依赖本机数据。
+- `.gitignore` 全局拒绝 `*.db` 与 `*.db-*`；`repository_hygiene_test` 在 `cargo test` 中执行 `git ls-files` 护栏，防止强制添加数据库。
 
 **TDD 步骤**：
-1. 先写失败测试：`tests/scaffold_test.rs` 断言 CLI `archiver status --db tests/fixtures/hot_small.db` 能跑通并输出「session 数 ≥ 1」。
+1. 先写失败测试：`tests/scaffold_test.rs` 在 `tempfile` 中生成 HOT 合成数据库，断言 CLI `archiver status --db <temp-path>` 能跑通并输出「session 数 ≥ 1」。
 2. 实现 `db/connection.rs`（只读打开 + PRAGMA `query_only=1`）+ `cli.rs` 的 `status` 子命令，跑通测试。
 3. 补内存/panic 安全测试：对一个**不存在的文件**、一个**损坏的 sqlite 文件**跑 `status`，断言返回可读错误而非 panic（never-swallow-errors 从第一行代码开始守）。
 
@@ -124,14 +125,14 @@ archiver/
 
 ## 4. Phase 1 — HOT + legacy 解析 → Entry 模型 + 无损往返验证
 
-**状态：已完成**（2026-07-15）。`cargo build`/`cargo test` 全绿（38 个测试：18 单元 + 20 集成）。`src/db/hot.rs` 实现了 `entries_v2`（动态列读取，R3 未知字段透传进 `Entry::scalars`）+ `entry_stages`（含 `request_group` 容器帧透明展开，镜像 `decodeStageRows`）+ `req_aux` 的读取；`src/model/entry.rs` 定义 `Entry`/`StagePayload`/`AuxFacet`；`src/db/codec.rs` 提供 HOT/TIER-1 共享的 gzip/zstd 自动分派解压（供 Phase 4 `db/tier1.rs` 直接复用，避免重复实现）；`src/verify.rs` 提供 canonical 比较（直接委托 `serde_json::Value::eq`，天然满足 spec 的 key 排序无关/array 顺序敏感/类型不归一语义）。真实 fixture（`tests/fixtures/hot_small.db`/`tier1_small.db`）全部 entry 无损往返验证通过（独立实现的地面真值解压器 vs 被测代码结果 canonical 相等）；人工合成的 legacy head-only fixture（现网无此类样本，见 Phase 0 发现）已覆盖；`tests/fixtures/edge_cases.json` 边界（i64::MAX/MIN、u64::MAX、-0 整数/浮点、NFC/NFD Unicode）往返保型验证通过；`tests/msgpack_numeric_spike_test.rs` 验证 rmp-serde 在不启用 `arbitrary_precision` 时对 `serde_json::Value` 的 msgpack transcode 完全保真，无需缓解方案（结论详见该测试文件头注释）。详见 Phase 1 交付报告。
+**状态：已完成**（2026-07-15；fixture 于 2026-07-16 改为运行时合成）。`src/db/hot.rs` 实现 `entries_v2` 动态列读取、`request_group` 透明展开与 `req_aux` 读取；`tests/common/mod.rs` 生成完整标量列、gzip/zstd、stage/aux 组合，`hot_roundtrip_test.rs` 继续用独立解压与展开逻辑作为地面真值。legacy head-only、数值及 Unicode 边界覆盖保持不变。
 
 **目标**：镜像 `serialize.ts::assembleFullEntry`/`deserializeEntry` 的读法，把 HOT `entry_stages`（含 `request_group` 透明展开）+ legacy head `blob_gz` + `entries_v2` 标量 + `req_aux` 组装成内部 `Entry` 结构；**不做去重、不做冷单元、不删源**，只验证「解析后再序列化 = 语义等价于源」。这是 FR1 的落地 + AC1 的前置骨架。
 
 **涉及文件**：`src/model/entry.rs`、`src/model/message.rs`、`src/db/hot.rs`、`src/normalize.rs`（先只做 canonicalize，不做易失标记剥离——那是 Phase 2）、`src/verify.rs`（先写最小版：两个 `serde_json::Value` 的 canonical 比较）。
 
 **TDD 步骤**：
-1. **先写失败测试**（`tests/hot_roundtrip_test.rs`）：对 `tests/fixtures/hot_small.db` 里的每个 entry，读出全部 stage + legacy head + req_aux 原始 blob，解压 → `serde_json::Value`；用「解析到 Entry → 再转回 `serde_json::Value`」的结果与「原始 blob 直接解析」的结果做 canonical 比较（即 `serde_json::Value::eq`，因为 `Value` 默认 `BTreeMap` 已经是 canonical 语义），期望相等。先写这个测试（此时 `model/entry.rs` 还是空实现，测试必然失败）。
+1. **先写失败测试**（`tests/hot_roundtrip_test.rs`）：对运行时合成数据库里的每个 entry，读出全部 stage + legacy head + req_aux 原始 blob，使用独立解压/展开逻辑与 `Entry` 结果做 canonical 比较。
 2. 实现 `db/hot.rs`：按 `entry_id` 拉 `entry_stages`（展开 `request_group` 里的 member stages，镜像 `isRequestGroupStage`/`REQUEST_GROUP_STAGES` 逻辑）+ legacy head blob（无 stage 行时）+ `req_aux`（4 facet）。
 3. 实现 `model/entry.rs`：定义 `Entry { id, session_id, scalar 字段..., stages: Vec<StagePayload>, aux: Vec<AuxFacet> }`，`StagePayload` 保留原始 JSON 结构（不拆 message，Phase 1 阶段整份 stage 当一个不透明 JSON 树），支持「解析进来的字段 = 序列化出去时原样透传」（对齐 R3：未知列/未知字段透传不丢）。
 4. 跑通测试，迭代到全绿。
@@ -229,7 +230,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 1. `tests/dedup_hasher_test.rs`：sha256 分桶 + 完整字节比对，构造两个不同内容但刻意选的（不追求真碰撞，只测「同 hash 分桶但字节不同」这一分支的正确统计），断言 collisions 计数正确、桶内比对逻辑正确。
 2. `tests/normalize_volatile_test.rs`：构造含 `cache_control` 在不同位置的两条「本质相同」消息，断言（a）剥离后两者 canonical 相等（哈希应相同）、（b）剥离出的 overlay 能把干净单元还原回各自原始字节。覆盖「消息里没有易失字段」（overlay 应为空）与「嵌套多层」两种情形。
 3. `tests/object_pool_incremental_test.rs`：断言去重表是增量维护（插入 N 个对象，内存/时间复杂度不因为已插入对象数增长而对新插入产生 O(N) 全表扫描——用 `HashMap<[u8;32], BlockLocator>` 实现，O(1) 插入/查找，测试断言用大 N（如 10 万条含 5 万重复）跑在合理时间内，而非真的做复杂度证明，作为回归护栏）。
-4. `tests/coldunit_roundtrip_test.rs`（核心）：对 `tests/fixtures/hot_small.db` 的每个 session，走「Phase 1 Entry 解析 → Phase 2 去重 → 写冷单元 → 读冷单元重建 → 与源 canonical 比较」全链路，断言逐 stage canonical 相等、碰撞数为 0。
+4. `tests/coldunit_roundtrip_test.rs`（核心）：对运行时合成 HOT 数据库的每个 session，走「Phase 1 Entry 解析 → Phase 2 去重 → 写冷单元 → 读冷单元重建 → 与源 canonical 比较」全链路，断言逐 stage canonical 相等、碰撞数为 0。
 5. 边界 fixture（承接 Phase 1 的 `edge_cases.json`）：把边界 case 塞进一个假 session 走一遍完整冷单元往返，断言类型等价保持、不做文本/数值归一化（AC1 的边界 fixture 要求）。
 6. `tests/blocks_bounded_memory_test.rs`：构造一个人工大 session（例如生成 5000 条含大量重复内容的合成 message，总原始 JSON 若干十 MB），跑 dedup+写冷单元，用 `/proc/self/status` 的 `VmHWM` 断言峰值不随总量线性暴涨到「全量加载」量级；这是趋势护栏，真实大 session 由 MemAvailable/cgroup/PSI 压力基准验收。
 7. 用 `analyze.py` 的口径在 `tests/fixtures` 或抽样真实大 session 上跑对照，人工核对压缩比量级与 PoC 报告接近（非自动化断言，作为阶段收尾的人工核查项，AC2 的真正自动化验收留到 Phase 2 收尾对真实 top-3 session 跑一次集成检查，见下）。
@@ -277,7 +278,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 2. `tests/dry_run_test.rs`：对 fixture 跑 `dry-run`，断言报告的「将删除 entry/session 范围 + 预计回收空间」**包含** msg_blob 孤儿行的预估字节（FR5 明确要求，否则系统性偏小）；断言 dry-run 不改变任何文件（跑完后源库与冷单元目录字节不变，用文件 hash 或 mtime 断言）。
 3. `tests/verify_gate_test.rs`：人为构造一个「验证会失败」的场景（篡改冷单元内容或注入一个 Entry 解析 bug），断言：校验失败 → 不删除源 → 返回明确错误（不是静默跳过）。
 4. `tests/delete_pipeline_test.rs`（核心，危险操作，只对**拷贝**跑）：
-   - 复制 `tests/fixtures/hot_small.db` 到临时目录；跑完整流水线（select → 写冷单元（含内部校验）→ **强制 verify 闸门**（重建 ≡ 源，此时冷单元已存在，才可校验）→ 显式确认 → 事务删除 `entries_v2`（级联验证 `entry_stages`/`req_msg`/`req_aux` 确实被级联清掉）→ `GC_ORPHAN_MSG_BLOB_SQL` 等价 SQL → `response_sessions` 孤儿处置 → `PRAGMA wal_checkpoint(TRUNCATE)` → 空间回收）。
+  - 在临时目录生成合成 HOT 数据库；跑完整流水线（select → 写冷单元（含内部校验）→ **强制 verify 闸门** → 显式确认 → 事务删除与级联验证 → msg_blob/response_sessions 清理 → checkpoint → 空间回收）。
    - **空间回收策略（major 修复）**：HOT `history.db` 已启用 `auto_vacuum=INCREMENTAL`（核实 `connection.ts:64`），上游 `tier1-compact.ts` 收尾也只跑 `PRAGMA incremental_vacuum`。**默认复用增量回收**（`PRAGMA incremental_vacuum`，无需整库排他重写、磁盘/内存开销远小于全量 VACUUM，贴合资源受限硬约束）;全量 `VACUUM` 仅作运维手动兜底子命令,且执行前**必须做磁盘余量前置检查**（剩余磁盘 ≥ 源库大小 × 1.2 才允许,否则报错而非硬跑到 ENOSPC——真实 history.db 16GB,全量 VACUUM 需约等大小临时空间）。record-not-adopted：默认全量 VACUUM——不采纳,理由如上。
    - 断言：删除前后 `msg_blob` 孤儿计数下降到 0（对该 session 相关的 hash）；`response_sessions` 中指向已删 session 的行被清理（或者若选择「不清理，理由无害」则改为断言这条路径被显式记录而非默默留着——**决定**：直接清理更彻底且与 msg_blob 孤儿处置同构，采用「删除已归档 session 对应的 response_sessions 行」而非「记录不清理」，因为清理成本等同 GC 一行 SQL，不采纳「不清理」选项，理由：既然要做，做干净的更符合 long-term-wins，不因为「无害」就不做该做的清理）；VACUUM 后文件实际字节数变小（断言新文件大小 < 删除前，非空判断即可，不要求精确数值）。
    - 断言四闸门缺一不可：分别只做「dry-run」「校验通过但未显式确认」「确认了但冷单元还没落盘完成（模拟半途中断）」三种半途状态，断言这三种情况下真实 `entries_v2` 行都还在（未被删除）。
@@ -298,7 +299,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 ## 7. Phase 4 — 遗留三层吸收
 
-**状态：已完成**（2026-07-16）。cargo test 全绿（`archiver` lib 86 个单测 + 全部 integration 测试文件的非 ignore 用例；两个真实大 seal 文件的重型结构校验按 Phase 2 同款惯例标 `#[ignore]`，release 模式手动跑通验证）。
+**状态：已完成**（2026-07-16）。常规测试使用运行时合成的 v1、v2 separate-index 与 v2 Embedded 布局；真实 seal 验证为仓库外、显式 `ARCHIVER_REAL_SEAL_DIR` 驱动的 `#[ignore]` 测试。
 
 `src/db/seal_reader.rs` 实现 v1（`sealed_chunk`，人工合成 fixture 覆盖，现网无真实实例）+ v2 两套独立解码路径（v2 又细分两个真实子变体：`archive-t2-*.db` 的「独立 idx 列 + NDJSON 流」与 `archive-0001..0007.db` 的「idx/vals 内嵌单个 JSON 对象」——Phase 0 假设的"v1 遗留格式真实实例"经 Phase 4 复核，实测其表结构与 v2 完全相同，只是 `sealed_column` 缺少独立 `idx` 列，属于 v2 家族的历史子变体，不是教科书 v1；真正的 `sealed_chunk` 格式现网确无样本）；单 entry 读取路径（`stream_ndjson_line_at`）用 `zstd::stream::Decoder` 增量读取 + `memchr` 批量扫描换行符，找到目标行即提前 break，不缓冲整列——相对上游 `zstdDecompressSync` 整列一次性解压是真正的流式改进；批量读取整个 session（`read_all_v2_entries_json`，供 `read_all_sealed_entries`/`merge.rs` 用）改用"每列只解压一次、按行分发给全部 entry"的策略（若循环调用单 entry 读取会导致 O(entries×columns) 重复解压，真实 1381-entry session 上实测会直接卡死）。
 
@@ -322,8 +323,8 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 **涉及文件**：`src/db/tier1.rs`、`src/db/seal_reader.rs`、`src/merge.rs`。
 
 **TDD 步骤**：
-1. `tests/seal_reader_v2_golden_test.rs`：对 `tests/golden/archive-t2-*.db`（真实文件的只读拷贝）跑读适配层，反序列化出若干 entry，与——**关键**——同一批 session 若仍存在于 HOT（`1a1428a4`/`e6ffc6de` 两个大 session 目前还在 HOT，尚未被 TS seal，可用它们手动触发一次 TS 侧 seal 生成新鲜 golden，或直接找现网已 seal 的 3 个 session 反查其 HOT 侧是否还有残留数据）比对，若 HOT 侧数据已被 TS 级联删除（`spec.md` §R1 标注的已知情况），退化为「读出来的字段类型正确、结构完整、无 panic」的弱校验 + 人工抽查几条消息内容是否合理（非自动化强校验，记录这一限制，与 head2head-findings 里「未做的铁证对照」呼应，风险已知且已在 spec R5 记录）。
-2. `tests/seal_reader_v1_test.rs`：v1 chunk 格式目前现网未必有实例（`SEAL_FILE_RE` 同时兼容 `archive-NNNN.db` 老格式；现网确实存在 `archive-0001..0007.db`，这批就是 v1 遗留！可直接作为 v1 golden fixture 只读拷贝）。断言按 `sessionId` + `indexInSession` 能正确定位到 `V1_CHUNK_SIZE=100` 的分块并解出 entry。
+1. `tests/seal_reader_v2_golden_test.rs`：常规测试运行时生成 separate-index v2 seal 并验证结构、类型和已知字段；忽略测试仅从 `ARCHIVER_REAL_SEAL_DIR` 读取仓库外真实 seal。
+2. `tests/seal_reader_v1_test.rs`：运行时生成历史 Embedded v2 子布局；真正的 v1 `sealed_chunk` 由单元测试合成 150 个 entry，跨越两个 100-entry chunk。
 3. `tests/tier1_direct_read_test.rs`：对 fixture `archive.db`（未 compact 的 session）直接读 `entry_stages`，复用 Phase 1 的 HOT 读逻辑（应该是同一份代码路径，因为 schema 相同——这里的 TDD 重点是断言「TIER-1 直读」和「HOT 读」共享同一个函数，不要重复实现）。
 4. `tests/tier1_locator_branch_test.rs`：对已 compact 的 session（`tier1_locator` 命中），断言正确跳转到对应 `archive-t1-<session>.db` 走 seal 读适配层（复用第 1 步同一份解码器，只是文件名前缀不同）。
 5. `tests/session_merge_test.rs`（核心）：构造一个人为「同一 session_id 部分 entry 在 HOT、部分在 TIER-1」的 fixture，断言合并后的 entry 集合 = 两侧并集、无重无漏（对应 AC7 的合并正确性要求），且合并后走 Phase 2 去重管线产出的冷单元回读等于两侧原始数据的语义并集。
@@ -334,7 +335,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 **依赖**：Phase 2（复用去重管线与冷单元写入）。可与 Phase 3 并行（两者都只依赖 Phase 2，互不依赖）。
 
 **风险**：
-- **R5**（已在 spec 标注）：TIER-2 seal 读适配层必须用真实 seal 文件做 golden 测试——本计划已把现网真实文件纳入 fixture 来源，覆盖 v1（`archive-000N.db`）与 v2（`archive-t2-*.db`）两种真实格式，风险缓解到位。
+- **R5**（已在 spec 标注）：真实 seal 兼容性仍需独立验证，但真实数据库不得进入 Git。CI 用合成格式夹具覆盖分支；发布/迁移前用仓库外只读真实 seal 跑忽略测试并保存结果。
 - 跨层合并的「去重范围」问题：FR2/N4 强调「session 内去重、不做跨 session 全局去重」，合并后的完整 session 在去重时应视为**一个** session（HOT 那部分 + TIER-1 那部分的 entry 合到一起去重），这是 D5 修复分裂 session 的本意，不是新决策，只是实现时要注意「合并」发生在「去重」之前，不要先分别对两半各自去重再拼接（那样会丢失跨 HOT/TIER-1 边界的重复消除机会，违背 FR7 的「消除旧格式技术债」目标）。
 
 **验收**（对应 spec）：
@@ -374,7 +375,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 
 修复过程中发现并修复一处真实 bug：判断「是否需要打开 TIER-1 可写连接」原来只看 `entries_v2`/`tier1_locator` 是否有残留，漏了 `tier2_manifest` 索引本身也存在 TIER-1 `archive.db` 里的场景（现网真实案例：`entries_v2`/`tier1_locator` 均无残留，只有 `tier2_manifest` 索引）——已补 `tier1_manifest_has_rows` 判据修复。
 
-**验证**：`tests/archive_legacy_e2e_test.rs` 用 `tests/golden/` 里**真实**的 TIER-2 seal 文件（`archive-t2-16e7d83e-...db`，14 个真实 entry，现网真实密封数据）驱动端到端测试——dry-run 写冷单元不动源、`--confirm` 跨层回收（seal 文件被删 + `tier2_manifest` 清理 + 冷单元完好）、resume 幂等跳过已完成 session。全程只操作 tempdir 里的拷贝，测试断言 `tests/golden` 原始文件 sha256 前后不变（已交叉核实）。
+**验证**：`tests/archive_legacy_e2e_test.rs` 在 `tempfile` 中合成 TIER-2 seal 与 `tier2_manifest`，端到端验证 dry-run、`--confirm` 跨层回收和 resume 幂等；不再复制或提交任何真实数据库。
 
 **major #2 —— 删源幂等窗口**：HOT 删除路径 `delete_session` 的 `COMMIT`（源已删）后、调用方把 `ledger` 转移到 `Deleted` 前存在真实的中断窗口——若进程在此时被杀，resume 重跑会因为源已空而报强制校验失败，导致整批 resume 卡死在该 session 上（非数据丢失，冷单元完好、源也确实删干净了，只是流程卡住需要人工干预）。`delete_merged_or_legacy_session` 的跨层删除同理：HOT/TIER-1 各自独立事务、seal 文件独立于数据库行，某一层已删完但其它层未删时被杀，resume 只为"仍有残留"的层构造 `sources`，严格 verify 会因为"冷单元里原属于已删层的 entry 现在哪个 source 都找不到"而报错。
 
@@ -393,7 +394,7 @@ sse_type_dict(type_id INTEGER PRIMARY KEY, type_name TEXT UNIQUE)
 - **AC4**（四闸门+ledger可从中断点重入）：达标——Phase 3 落地四闸门，Phase 5 E 块落地 ledger 持久化，本轮 major #2 修复补齐了"删源提交与 ledger 推进之间的中断窗口"这个此前未覆盖的具体重入场景，`delete_idempotency_window_test.rs` 端到端验证。
 - **AC5**（端到端≤5min + 运行时内存压力守卫）：达标；固定 4GB RSS 标准已废止，真实数据基准继续记录 VmHWM，并断言未进入 critical 压力。
 - **AC6**（完整性校验命令）：达标（本轮补齐），`verify-integrity` CLI + `verify_integrity_test.rs` 验证「损坏一个 block→报错」。
-- **AC7**（遗留吸收+跨层合并+吸收后回收）：**达标（本轮修复前实际不达标，只是集成测试层面看似覆盖，真正的 CLI 端到端入口此前缺失）**——`archive-legacy` 命令 + `archive_legacy_e2e_test.rs` 用真实 golden seal 文件验证了从枚举到回收的完整链路，这是本次终审复核最重要的发现：**AC 达标不能只看"底层机制是否被集成测试覆盖"，必须确认存在真实可调用的端到端入口**。
+- **AC7**（遗留吸收+跨层合并+吸收后回收）：**达标**——`archive-legacy` 命令 + 合成 seal 端到端测试验证从枚举到回收的完整链路；仓库外真实数据运行记录提供独立生产证据。
 
 ---
 
