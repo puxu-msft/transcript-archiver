@@ -200,17 +200,19 @@ fn main() -> anyhow::Result<()> {
                 run_archive_orphans(&hot_db, cutoff_ms, &cold_unit_dir, confirm, &ledger_db)?;
             if report.orphan_entry_count == 0 {
                 println!("archive-orphans: 没有满足冷却谓词的孤儿 entry（session_id 为 NULL/空字符串），无需处理");
-            } else if report.skipped_already_done {
-                println!(
-                    "archive-orphans: {} 个孤儿 entry，因幂等重入已达目标状态被跳过",
-                    report.orphan_entry_count
-                );
             } else {
                 println!(
-                    "archive-orphans: 已归档 {} 个孤儿 entry，已删除={}",
-                    report.orphan_entry_count, report.deleted,
+                    "archive-orphans: {} 个孤儿 entry 分成 {} 条会话链，已归档 {} 条（{} 条因幂等重入被跳过），已删除={}",
+                    report.orphan_entry_count,
+                    report.group_count,
+                    report.archived_generated_session_ids.len(),
+                    report.skipped_already_done_generated_session_ids.len(),
+                    report.deleted,
                 );
-                if let Some(obs) = &report.observability {
+                for generated_id in &report.archived_generated_session_ids {
+                    println!("  链={generated_id}（生成 id，原始 session_id 为 NULL/空字符串）");
+                }
+                for obs in &report.observability {
                     println!("  {obs}");
                 }
                 if !confirm {

@@ -50,7 +50,37 @@ use crate::db::connection::{self, ConnectionError};
 /// entry 自己原样保留的 `None`/空字符串——见该函数往 `manifest_entry`
 /// 表 INSERT 的语句），因此归档 → 还原是无损的：每个孤儿 entry 还原后
 /// `session_id` 仍是 NULL/空字符串，不会被错误地"过继"给这个容器名。
+///
+/// **细化后的定位（用户需求升级为按链分组 + 生成标记 session-id 后）**：
+/// 本常量现在只在 [`crate::delete::delete_orphan_chain_groups`] 的多源
+/// 校验里作为一个**诊断占位符**传给 `session_id` 参数（该参数只在
+/// TIER-2 seal 分支里有意义，孤儿归档目前不提供 seal 源，因此这里传什么
+/// 值都不影响正确性）——真正对外暴露、写进每个冷单元 `cold_meta.
+/// session_id` 的值，是各自会话链的 [`generate_chain_session_id`] 生成
+/// id，不再是这个固定容器名（旧版单容器实现已废弃，见
+/// [`group_cold_orphan_entries_by_chain`]）。
 pub const NULL_SESSION_CONTAINER_ID: &str = "__null_session__";
+
+/// `cold_meta` 标记键：值为 `"1"` 时表示该冷单元的容器 `session_id`
+/// （`cold_meta.session_id`）是归档器合成的，不是原始遥测数据中真实
+/// 存在过的 session_id。
+///
+/// **为什么需要这个标记（用户需求核心）**：孤儿 entry 在原始
+/// `entries_v2` 里的 `session_id` 全部是 NULL/空字符串——归档器为了让
+/// 「一个连通分量对应一个冷单元文件」这件事有名字可用，才合成了一个
+/// 确定性 id（[`generate_chain_session_id`]）。若不显式标记，未来任何
+/// 读取这个冷单元的人（人工排查/离线分析工具）可能误以为
+/// `cold_meta.session_id` 是原始遥测系统里真实分配过的 session
+/// 标识符，从而做出错误推断（例如误以为客户端曾经真的携带过这个
+/// session_id 头）。见 [`ORIGINAL_SESSION_ID_NULL_META_KEY`] 配套标记。
+pub const GENERATED_SESSION_ID_META_KEY: &str = "session_id_generated";
+
+/// `cold_meta` 标记键：值为 `"1"` 时表示该冷单元内**全部** entry 在原始
+/// `entries_v2` 里的 `session_id` 列都是 NULL 或空字符串——与
+/// [`GENERATED_SESSION_ID_META_KEY`] 配套，从「容器 id 是生成的」和
+/// 「原始数据确实是 NULL」两个角度共同确认这是孤儿归档产物，而不是一个
+/// 因某种 bug 产生的、看起来奇怪的普通 session 冷单元。
+pub const ORIGINAL_SESSION_ID_NULL_META_KEY: &str = "original_session_id_null";
 
 /// session 选择相关的错误。
 #[derive(Debug, Error)]
@@ -141,6 +171,11 @@ pub fn select_cold_sessions(
 /// TIER-1/TIER-2 有残留不是本函数关心的问题（`archive-orphans` 子命令
 /// 目前只处理 HOT 侧孤儿，TIER-1/TIER-2 孤儿吸收留给未来扩展，若有需要
 /// 在报告中提出）。
+///
+/// **调用方通常应改用 [`group_cold_orphan_entries_by_chain`]**（按
+/// `prev_req_id` 连通分量分组、每组生成确定性 id）——本函数保留作为
+/// 「不关心链结构、只要全部孤儿 entry_id 扁平列表」场景的底层查询，也
+/// 供 [`group_cold_orphan_entries_by_chain`] 内部复用同一套冷却谓词。
 pub fn select_cold_orphan_entry_ids(
     hot_db_path: &Path,
     config: &SessionSelectConfig,
@@ -156,6 +191,200 @@ pub fn select_cold_orphan_entry_ids(
         .query_map([config.cutoff_ms], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ids)
+}
+
+/// 一条由 `prev_req_id` 连通分量还原出的孤儿会话链。
+///
+/// **命名澄清**：`generated_session_id` 不是原始数据的一部分——原始
+/// `entries_v2.session_id` 对这些 entry 全部是 NULL/空字符串（见
+/// [`GeneratedSessionMarker`] 的 cold_meta 标记，读者据此可判断
+/// 「这个 session_id 是归档器合成的，不代表原始遥测里存在过这个值」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanChainGroup {
+    /// 归档器为该链合成的确定性 session_id（`gen-<sha256(root_entry_id)
+    /// 前16位hex>`，见 [`generate_chain_session_id`]）。
+    pub generated_session_id: String,
+    /// 该链的根 entry_id（连通分量内 `prev_req_id` 链條不指向组内任何
+    /// 其它成员的那个 entry；多根时取字典序最小的一个，保证确定性——
+    /// 见 [`group_cold_orphan_entries_by_chain`] 文档「多根处理」）。
+    pub root_entry_id: String,
+    /// 该链全部成员的 entry_id（按 `started_at` 升序，`select_cold_
+    /// sessions` 惯例的组内版本；不含链外任何 entry）。
+    pub entry_ids: Vec<String>,
+}
+
+/// 基于 `prev_req_id` 把全部孤儿 entry（`session_id IS NULL OR ''`）分组
+/// 为连通分量（无向：`a.prev_req_id = b.id` 或 `b.prev_req_id = a.id`
+/// 都视为 a、b 同链），每个连通分量对应未来的**一个**冷单元文件。
+///
+/// **为什么是连通分量而不是「跟着 prev_req_id 一路走到底」的单向链**：
+/// `prev_req_id` 本身在源库里只是「同 (session, agent) 分组内最近一次
+/// 请求」的单向指针（见 `search-index-write.ts` 的
+/// `UPDATE_PREV_REQ_ID_SQL` 注释——孤儿 entry 的 `session_id`/`agent_id`
+/// 全部 `IS NULL`，因此 SQL 里 `e2.session_id IS entries_v2.session_id`
+/// 对全部孤儿互相成立，`prev_req_id` 实际上把**全部**孤儿串成一条按
+/// `started_at` 排序的链——但用户要求的是「通用支持 N 条独立链」的分组
+/// 逻辑，不能假设现网这次恰好是 1 条链就把实现写死成单向遍历）。用
+/// 无向连通分量分组，即使未来某次孤儿数据里 `prev_req_id` 出现分叉/
+/// 多个独立子图（例如两个完全独立的 in-flight 请求恰好都没有
+/// `session_id`），也能各自正确分组，不会把本不相关的两条链错误合并
+/// 或错误拆散。
+///
+/// **算法**：并查集（union-find），对 `expected_ids`（通常是
+/// [`select_cold_orphan_entry_ids`] 的返回值）中的每个 entry_id：
+/// 1. 若其 `prev_req_id` 也在 `expected_ids` 集合内（即 prev 本身也是
+///    满足冷却谓词的孤儿），union 两者。
+/// 2. `prev_req_id` 指向集合外的 entry（例如 prev 本身有真实
+///    session_id、或 prev 已被归档删除、或压根不存在）时，不 union——
+///    这类边界情况下该 entry 仍归入「以自己为根」的单成员分量，不会
+///    因为一个外部指针就跨界连到不相关的分组。
+///
+/// **多根处理**：理论上一个连通分量内可能存在多个「入度为 0」的根
+/// （如两条独立子链因为某个中间 entry 的 `prev_req_id` 被错误共享而
+/// 被 union 到一起——现网未观察到，但不假设不会发生）；为保证
+/// **确定性**（同一份数据重跑必须得到同一个 [`OrphanChainGroup`] 集合），
+/// 取该分量内字典序最小的 entry_id 作为 [`OrphanChainGroup::root_entry_id`]
+/// 参与 session_id 生成，而不是依赖并查集内部实现细节的“代表元”（那个
+/// 会随实现变化，不满足确定性要求）。
+///
+/// **内存**：一次性读出全部孤儿 `(id, prev_req_id, started_at)` 三元组
+/// （孤儿总数现网实测 709，即使未来涨到数万也只是数万个短字符串三元组，
+/// 与「展开 entry 全部内容」的量级完全不同，不违反 NFR2——真正的内存
+/// 有界靠 [`crate::cli::run_archive_orphans`] 对每组仍然流式读取/写入
+/// entry 内容，本函数只处理轻量的 id 级图结构）。
+pub fn group_cold_orphan_entries_by_chain(
+    hot_db_path: &Path,
+    config: &SessionSelectConfig,
+) -> Result<Vec<OrphanChainGroup>, SessionSelectError> {
+    let conn = connection::open_readonly(hot_db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, prev_req_id, started_at FROM entries_v2
+         WHERE (session_id IS NULL OR session_id = '')
+           AND started_at < ?1
+         ORDER BY started_at ASC, id ASC",
+    )?;
+    let rows: Vec<(String, Option<String>, i64)> = stmt
+        .query_map([config.cutoff_ms], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    drop(conn);
+
+    Ok(group_orphan_rows_by_chain(rows))
+}
+
+/// [`group_cold_orphan_entries_by_chain`] 的纯函数核心（不依赖 sqlite
+/// 连接，供单元测试直接构造行数据验证并查集逻辑，不需要每次都建
+/// fixture 数据库）。
+fn group_orphan_rows_by_chain(
+    rows: Vec<(String, Option<String>, i64)>,
+) -> Vec<OrphanChainGroup> {
+    use std::collections::HashMap;
+
+    if rows.is_empty() {
+        return Vec::new();
+    }
+
+    // 索引：entry_id -> 该行在 `rows` 中的下标，供并查集 union 时把
+    // `prev_req_id` 字符串解析成下标。
+    let index_of: HashMap<&str, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _, _))| (id.as_str(), i))
+        .collect();
+
+    let mut parent: Vec<usize> = (0..rows.len()).collect();
+
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        if parent[x] != x {
+            parent[x] = find(parent, parent[x]);
+        }
+        parent[x]
+    }
+
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            // 按下标数值大小固定谁并入谁（而非「秩」/「大小」启发式）——
+            // 分组结果本身不依赖这个选择（并查集只决定连通性，不决定
+            // 谁是"代表元"，代表元的选取见后面按字典序重新求根的步骤），
+            // 这里选最简单的实现，保持确定性不依赖 union 调用顺序。
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    }
+
+    for (i, (_, prev_req_id, _)) in rows.iter().enumerate() {
+        if let Some(prev_id) = prev_req_id
+            && let Some(&j) = index_of.get(prev_id.as_str())
+        {
+            union(&mut parent, i, j);
+        }
+    }
+
+    // 按并查集的根下标分桶。
+    let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..rows.len() {
+        let root = find(&mut parent, i);
+        buckets.entry(root).or_default().push(i);
+    }
+
+    let mut groups: Vec<OrphanChainGroup> = buckets
+        .into_values()
+        .map(|mut member_indices| {
+            // 组内按 (started_at, id) 升序（与 `select_cold_orphan_entry_ids`
+            // 的排序一致，"先处理最老的"惯例）。
+            member_indices.sort_by(|&a, &b| {
+                (rows[a].2, rows[a].0.as_str()).cmp(&(rows[b].2, rows[b].0.as_str()))
+            });
+            let entry_ids: Vec<String> = member_indices.iter().map(|&i| rows[i].0.clone()).collect();
+            // **确定性根**：字典序最小的 entry_id（而非并查集内部代表
+            // 元），见函数文档「多根处理」。
+            let root_entry_id = entry_ids.iter().min().cloned().unwrap_or_default();
+            let generated_session_id = generate_chain_session_id(&root_entry_id);
+            OrphanChainGroup {
+                generated_session_id,
+                root_entry_id,
+                entry_ids,
+            }
+        })
+        .collect();
+
+    // 组间按根 entry_id 排序，保证 [`group_cold_orphan_entries_by_chain`]
+    // 返回顺序本身也是确定性的（不依赖 `HashMap` 迭代顺序）。
+    groups.sort_by(|a, b| a.root_entry_id.cmp(&b.root_entry_id));
+    groups
+}
+
+/// 为一条孤儿会话链生成**确定性**合成 session_id：
+/// `gen-<sha256(root_entry_id) 前 16 位 hex>`。
+///
+/// **确定性**是硬约束（重跑同一份源数据必须得到同一个生成 id，否则
+/// ledger 幂等判据、cold_unit_dir 里的文件名都会在重跑间漂移，NFR6
+/// 幂等重入直接失效）——固定为 `root_entry_id` 的纯函数，不依赖任何
+/// 运行时状态（时间戳、随机数、进程内计数器等）。
+///
+/// **前缀 `gen-`**：让文件名/日志一眼可辨「这是归档器合成的 id，不是
+/// 原始遥测 session_id」（真实 session_id 由 Claude Code 生成的 UUID
+/// 或类似标识符，不会带这个前缀，冲突概率可忽略）。
+///
+/// **16 位 hex（64 bit）**：sha256 摘要的前 8 字节。孤儿链数量现网 1
+/// 条、可预见的未来也是个位数到几十条量级，64 bit 的碰撞概率
+/// （生日悖论下需要约 2^32 条链才有显著碰撞风险）远超实际需求，选择
+/// 全 32 字节反而让文件名/日志过长，不利于人工核对。
+pub fn generate_chain_session_id(root_entry_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(root_entry_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("gen-{hex}")
 }
 
 /// 把一个文件系统路径编码进 sqlite URI 的 `file:` scheme（供
@@ -399,6 +628,126 @@ mod tests {
         let ids =
             select_cold_orphan_entry_ids(&path, &SessionSelectConfig { cutoff_ms: 5000 }).unwrap();
         assert!(ids.is_empty());
+    }
+
+    fn make_hot_db_with_prev_req_id(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entries_v2 (id TEXT PRIMARY KEY, session_id TEXT, started_at INTEGER, prev_req_id TEXT, blob_gz BLOB);",
+        )
+        .unwrap();
+        path
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_entry_with_prev(
+        conn: &Connection,
+        id: &str,
+        session_id: Option<&str>,
+        started_at: i64,
+        prev_req_id: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO entries_v2 (id, session_id, started_at, prev_req_id, blob_gz) VALUES (?1, ?2, ?3, ?4, x'00')",
+            rusqlite::params![id, session_id, started_at, prev_req_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn generate_chain_session_id_is_deterministic_and_prefixed() {
+        let a = generate_chain_session_id("root-1");
+        let b = generate_chain_session_id("root-1");
+        assert_eq!(a, b, "同一 root_entry_id 必须产生相同的生成 id（幂等）");
+        assert!(a.starts_with("gen-"));
+        assert_eq!(a.len(), "gen-".len() + 16, "16 位 hex（64 bit）");
+
+        let c = generate_chain_session_id("root-2");
+        assert_ne!(a, c, "不同 root_entry_id 应产生不同 id");
+    }
+
+    #[test]
+    fn group_cold_orphan_entries_by_chain_splits_two_independent_prev_req_id_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_hot_db_with_prev_req_id(dir.path(), "hot.db");
+        let conn = Connection::open(&path).unwrap();
+
+        // 链 A：a1 <- a2 <- a3（a2.prev_req_id = a1，a3.prev_req_id = a2）。
+        insert_entry_with_prev(&conn, "a1", None, 1000, None);
+        insert_entry_with_prev(&conn, "a2", None, 1100, Some("a1"));
+        insert_entry_with_prev(&conn, "a3", None, 1200, Some("a2"));
+        // 链 B：完全独立的另一条链。
+        insert_entry_with_prev(&conn, "b1", Some(""), 2000, None);
+        insert_entry_with_prev(&conn, "b2", Some(""), 2100, Some("b1"));
+        // 正常 session 的 entry：不应出现在任何孤儿分组里。
+        insert_entry_with_prev(&conn, "normal", Some("real-session"), 1000, None);
+        drop(conn);
+
+        let groups =
+            group_cold_orphan_entries_by_chain(&path, &SessionSelectConfig { cutoff_ms: 5000 })
+                .unwrap();
+
+        assert_eq!(groups.len(), 2, "应拆分成 2 条独立链");
+
+        let group_a = groups.iter().find(|g| g.entry_ids.contains(&"a1".to_string())).unwrap();
+        assert_eq!(group_a.root_entry_id, "a1");
+        assert_eq!(
+            group_a.entry_ids,
+            vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]
+        );
+        assert_eq!(
+            group_a.generated_session_id,
+            generate_chain_session_id("a1")
+        );
+
+        let group_b = groups.iter().find(|g| g.entry_ids.contains(&"b1".to_string())).unwrap();
+        assert_eq!(group_b.root_entry_id, "b1");
+        assert_eq!(group_b.entry_ids, vec!["b1".to_string(), "b2".to_string()]);
+        assert_eq!(
+            group_b.generated_session_id,
+            generate_chain_session_id("b1")
+        );
+
+        assert_ne!(group_a.generated_session_id, group_b.generated_session_id);
+
+        // 正常 session entry 不应出现在任何分组里。
+        for group in &groups {
+            assert!(!group.entry_ids.contains(&"normal".to_string()));
+        }
+    }
+
+    #[test]
+    fn group_cold_orphan_entries_by_chain_treats_entry_with_prev_outside_cooled_set_as_singleton() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_hot_db_with_prev_req_id(dir.path(), "hot.db");
+        let conn = Connection::open(&path).unwrap();
+
+        // e1 的 prev_req_id 指向一个不存在/不在冷却集合内的 id：应独立
+        // 成组，而不是因为一个悬空指针被跨界连到别处。
+        insert_entry_with_prev(&conn, "e1", None, 1000, Some("does-not-exist"));
+        insert_entry_with_prev(&conn, "e2", None, 2000, None);
+        drop(conn);
+
+        let groups =
+            group_cold_orphan_entries_by_chain(&path, &SessionSelectConfig { cutoff_ms: 5000 })
+                .unwrap();
+
+        assert_eq!(groups.len(), 2, "两个悬空/独立 entry 应各自成一组");
+    }
+
+    #[test]
+    fn group_cold_orphan_entries_by_chain_returns_empty_when_no_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_hot_db_with_prev_req_id(dir.path(), "hot.db");
+        let conn = Connection::open(&path).unwrap();
+        insert_entry_with_prev(&conn, "e1", Some("s1"), 1000, None);
+        drop(conn);
+
+        let groups =
+            group_cold_orphan_entries_by_chain(&path, &SessionSelectConfig { cutoff_ms: 5000 })
+                .unwrap();
+        assert!(groups.is_empty(), "空 fixture 应优雅返回 0 组，不报错");
     }
 
     #[test]

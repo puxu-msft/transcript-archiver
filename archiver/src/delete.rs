@@ -257,40 +257,53 @@ pub fn dry_run_orphans(conn: &Connection) -> Result<DryRunReport, DeleteError> {
     })
 }
 
-/// **孤儿 entry 删除四闸门流水线**（`archive-orphans` 子命令专用）：
-/// 与 [`delete_session`] 同一套四闸门（确认 → 强制校验 → 持久化校验 →
-/// 级联删除+GC），唯二区别：
-/// 1. 校验用 [`crate::verify::verify_cold_unit_against_source_for_entry_ids`]
-///    （期望集合是调用方传入的孤儿 entry_id 列表，而非按 session_id 反查
-///    ——理由见该函数文档）。
-/// 2. 删除谓词是 `session_id IS NULL OR session_id = ''`，而不是
-///    `session_id = ?`（孤儿 entry 天然没有单一 session_id 可供匹配）。
+/// **孤儿会话链删除四闸门流水线**（`archive-orphans` 子命令专用，支持
+/// 按 `prev_req_id` 连通分量拆分成 N 个冷单元后的场景）：与
+/// [`delete_session`] 同一套四闸门（确认 → 强制校验 → 持久化校验 →
+/// 级联删除+GC），区别：
+/// 1. **校验按组分别进行**：每个连通分量各自写了一个独立冷单元，
+///    `cold_units` 里的每个 `(cold_unit_path, expected_entry_ids)` 各自
+///    调用 [`crate::verify::verify_cold_unit_against_source_for_entry_ids`]
+///    校验——不能像单容器版那样只校验一个冷单元，必须对**全部**冷单元
+///    都校验通过，才允许继续到删除步骤（任何一组校验失败，整批孤儿
+///    都不会被删除，不存在"删了一半"的中间态）。
+/// 2. **删除谓词沿用单容器版、不变**：`DELETE ... WHERE session_id IS
+///    NULL OR session_id = ''` 仍是一次性、跨全部孤儿的批量删除（不按
+///    每个连通分量分别 DELETE）——孤儿 entry 在源库里天然没有可用于
+///    精确圈定"这一组"的列（它们的 `session_id` 全部是 NULL/空，只有
+///    `prev_req_id` 能重建分组，但那是只读推导，不适合当作 DELETE 的
+///    WHERE 条件），且四闸门第 2 步（全部冷单元校验通过）已经保证了
+///    "即将被删除的每一行都已经被验证收录进某个冷单元"，所以用同一个
+///    宽泛谓词一次删完是安全的（与 kick-off 决定一致：谓词复用，不
+///    重新设计成按组删除）。
 ///
-/// `cold_unit_path` 必须是 [`crate::coldunit::writer::write_cold_unit`]
-/// 完整写入（容器 session_id 为
-/// `crate::session_select::NULL_SESSION_CONTAINER_ID`）的冷单元；
-/// `expected_entry_ids` 必须与写入该冷单元时使用的孤儿 entry_id 集合
-/// 完全一致（通常直接复用
-/// [`crate::session_select::select_cold_orphan_entry_ids`] 的返回值）。
+/// `cold_units` 的每个 `expected_entry_ids` 必须与写入对应冷单元时使用
+/// 的孤儿 entry_id 集合完全一致（通常直接复用
+/// [`crate::session_select::OrphanChainGroup::entry_ids`]）。
+///
+/// **幂等短路**：若源侧孤儿已全部清空，且**全部** `cold_units` 都仍然
+/// durable（非空、可重新打开），视为「已完成的重放调用」，直接返回
+/// 零效果报告——理由与单容器版一致（见旧版 `delete_orphan_entries` 的
+/// 文档，此处不重复展开）。
 ///
 /// 危险红线同 [`delete_session`]：`conn` 必须指向**拷贝**。
-pub fn delete_orphan_entries(
+pub fn delete_orphan_chain_groups(
     conn: &Connection,
-    cold_unit_path: &Path,
-    expected_entry_ids: &[String],
+    cold_units: &[(std::path::PathBuf, Vec<String>)],
     confirmed: bool,
 ) -> Result<DeleteReport, DeleteError> {
     if !confirmed {
         return Err(DeleteError::NotConfirmed);
     }
 
-    // 幂等短路：源侧孤儿已全部清空 + 冷单元非空持久存在 ⇒ 视为已完成的
-    // 重放调用（同 `delete_session_with_maintenance` 的幂等窗口修复，
-    // 理由不再重复展开）。
     let source_already_empty = orphans_have_no_rows(conn)?;
     if source_already_empty {
-        let cold_unit_entry_count = read_cold_unit_manifest_entry_count(cold_unit_path)?;
-        if cold_unit_entry_count > 0 {
+        let all_durable = cold_units
+            .iter()
+            .map(|(path, _)| read_cold_unit_manifest_entry_count(path))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|counts| !counts.is_empty() && counts.iter().all(|&c| c > 0));
+        if all_durable.unwrap_or(false) {
             return Ok(DeleteReport {
                 session_id: crate::session_select::NULL_SESSION_CONTAINER_ID.to_string(),
                 ..Default::default()
@@ -298,14 +311,15 @@ pub fn delete_orphan_entries(
         }
     }
 
-    let verify_report = verify::verify_cold_unit_against_source_for_entry_ids(
-        cold_unit_path,
-        conn,
-        expected_entry_ids,
-        crate::session_select::NULL_SESSION_CONTAINER_ID,
-    )?;
-
-    assert_cold_unit_durable(cold_unit_path, verify_report.checked_entry_count)?;
+    for (cold_unit_path, expected_entry_ids) in cold_units {
+        let verify_report = verify::verify_cold_unit_against_source_for_entry_ids(
+            cold_unit_path,
+            conn,
+            expected_entry_ids,
+            crate::session_select::NULL_SESSION_CONTAINER_ID,
+        )?;
+        assert_cold_unit_durable(cold_unit_path, verify_report.checked_entry_count)?;
+    }
 
     for table in [
         "entry_stages",
@@ -1313,14 +1327,14 @@ mod tests {
     }
 
     #[test]
-    fn delete_orphan_entries_rejects_when_not_confirmed() {
+    fn delete_orphan_chain_groups_rejects_when_not_confirmed() {
         let dir = tempfile::tempdir().unwrap();
         let path = make_full_schema_db_with_orphans(dir.path());
         let conn = Connection::open(&path).unwrap();
         let cold_unit_path = dir.path().join("cold.db");
         let ids = vec!["orphan-1".to_string(), "orphan-2".to_string()];
 
-        let result = delete_orphan_entries(&conn, &cold_unit_path, &ids, false);
+        let result = delete_orphan_chain_groups(&conn, &[(cold_unit_path, ids)], false);
         assert!(matches!(result, Err(DeleteError::NotConfirmed)));
 
         let remaining: i64 = conn
@@ -1334,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_orphan_entries_end_to_end_lossless_and_scoped() {
+    fn delete_orphan_chain_groups_end_to_end_lossless_and_scoped() {
         let dir = tempfile::tempdir().unwrap();
         let path = make_full_schema_db_with_orphans(dir.path());
         let conn = Connection::open(&path).unwrap();
@@ -1367,7 +1381,8 @@ mod tests {
         assert_eq!(by_id.remove("orphan-2").unwrap(), Some(String::new()));
 
         let ids = vec!["orphan-1".to_string(), "orphan-2".to_string()];
-        let report = delete_orphan_entries(&conn, &cold_unit_path, &ids, true).unwrap();
+        let report =
+            delete_orphan_chain_groups(&conn, &[(cold_unit_path, ids)], true).unwrap();
         assert_eq!(report.deleted_entry_count, 2);
         assert_eq!(report.gc_msg_blob_row_count, 1, "hash-orphan-only 应被 GC");
         assert_eq!(report.gc_response_sessions_row_count, 1);
@@ -1401,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_orphan_entries_is_idempotent_on_replay() {
+    fn delete_orphan_chain_groups_is_idempotent_on_replay() {
         let dir = tempfile::tempdir().unwrap();
         let path = make_full_schema_db_with_orphans(dir.path());
         let conn = Connection::open(&path).unwrap();
@@ -1416,11 +1431,59 @@ mod tests {
         .unwrap();
 
         let ids = vec!["orphan-1".to_string(), "orphan-2".to_string()];
-        delete_orphan_entries(&conn, &cold_unit_path, &ids, true).unwrap();
+        delete_orphan_chain_groups(&conn, &[(cold_unit_path.clone(), ids.clone())], true).unwrap();
 
         // 重放同一次调用（模拟进程在 ledger 转移前被杀后 resume 重跑）：
         // 源已空，应走幂等短路，不报错、不重复删除。
-        let replay = delete_orphan_entries(&conn, &cold_unit_path, &ids, true).unwrap();
+        let replay =
+            delete_orphan_chain_groups(&conn, &[(cold_unit_path, ids)], true).unwrap();
         assert_eq!(replay.deleted_entry_count, 0);
+    }
+
+    #[test]
+    fn delete_orphan_chain_groups_verifies_all_groups_before_deleting_any() {
+        // 两条独立链各自一个冷单元；其中一个冷单元的期望集合被故意搞错
+        // （少写一个 entry_id），四闸门第 2 步应对**全部**冷单元校验，
+        // 任一失败则整批孤儿都不应被删除（不存在"删了一半"的中间态）。
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_full_schema_db_with_orphans(dir.path());
+        let conn = Connection::open(&path).unwrap();
+
+        let cold_a = dir.path().join("group_a.db");
+        let cold_b = dir.path().join("group_b.db");
+        let entries = make_orphan_entries();
+        crate::coldunit::writer::write_cold_unit(
+            &cold_a,
+            "gen-group-a",
+            vec![entries[0].clone()],
+            crate::ledger::SourceTier::Hot,
+        )
+        .unwrap();
+        crate::coldunit::writer::write_cold_unit(
+            &cold_b,
+            "gen-group-b",
+            vec![entries[1].clone()],
+            crate::ledger::SourceTier::Hot,
+        )
+        .unwrap();
+
+        let cold_units = vec![
+            (cold_a, vec!["orphan-1".to_string()]),
+            // 故意给错误的期望集合（应为 orphan-2，这里错写成一个不存在
+            // 的 id），模拟"某组冷单元与源不一致"的场景。
+            (cold_b, vec!["wrong-id".to_string()]),
+        ];
+
+        let result = delete_orphan_chain_groups(&conn, &cold_units, true);
+        assert!(result.is_err(), "任一组校验失败应整体拒绝删除");
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_v2 WHERE session_id IS NULL OR session_id = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 2, "任一组校验失败时，全部孤儿源数据必须保持原样");
     }
 }

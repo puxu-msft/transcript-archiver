@@ -268,7 +268,7 @@ impl SessionWriter {
         session_id: &str,
         threshold_bytes: usize,
     ) -> Result<Self, WriteError> {
-        Self::create_with_options(path, session_id, threshold_bytes, None)
+        Self::create_with_options(path, session_id, threshold_bytes, None, &[])
     }
 
     fn create_with_source_bytes(
@@ -281,6 +281,35 @@ impl SessionWriter {
             session_id,
             DEFAULT_BLOCK_THRESHOLD_BYTES,
             Some(source_bytes),
+            &[],
+        )
+    }
+
+    /// 与 [`Self::create_with_source_bytes`] 相同，但额外接受一批
+    /// `(key, value)` 键值对，原样写进 `cold_meta`（`INSERT INTO cold_meta
+    /// (k, v) VALUES (?, ?)`，一 key 一行）——供
+    /// `archive-orphans` 子命令标记「这个 session_id 是归档器合成的、
+    /// 原始数据里对应 entry 的 `session_id` 全部是 NULL/空字符串」，见
+    /// `crate::session_select::GENERATED_SESSION_ID_META_KEY`/
+    /// `crate::session_select::ORIGINAL_SESSION_ID_NULL_META_KEY` 的文档。
+    ///
+    /// **不影响任何 entry 的 `session_id`**：本函数只在冷单元级别的
+    /// `cold_meta` 表追加行，`write_entry` 写入 `manifest_entry` 时仍然
+    /// 使用调用方传入的每个 `Entry.session_id` 原样值——容器
+    /// session_id（含是否标记为"生成的"）与每个 entry 自己的
+    /// session_id 是两个完全独立的存储位置，互不覆盖（无损性核心）。
+    fn create_with_source_bytes_and_extra_meta(
+        path: impl AsRef<Path>,
+        session_id: &str,
+        source_bytes: u64,
+        extra_meta: &[(&str, &str)],
+    ) -> Result<Self, WriteError> {
+        Self::create_with_options(
+            path,
+            session_id,
+            DEFAULT_BLOCK_THRESHOLD_BYTES,
+            Some(source_bytes),
+            extra_meta,
         )
     }
 
@@ -289,6 +318,7 @@ impl SessionWriter {
         session_id: &str,
         threshold_bytes: usize,
         source_bytes: Option<u64>,
+        extra_meta: &[(&str, &str)],
     ) -> Result<Self, WriteError> {
         let path = path.as_ref();
         if path.exists() {
@@ -303,6 +333,12 @@ impl SessionWriter {
             "INSERT INTO cold_meta (k, v) VALUES ('session_id', ?1)",
             [session_id],
         )?;
+        for (key, value) in extra_meta {
+            conn.execute(
+                "INSERT INTO cold_meta (k, v) VALUES (?1, ?2)",
+                rusqlite::params![key, value],
+            )?;
+        }
         // 整个 session 的写入在一个事务内完成：单条 INSERT 默认各自
         // autocommit，逐条 fsync 会让哪怕几十条记录的 session 也慢到
         // 分钟级；批量写入用单一事务，收尾统一提交 + 一次性
@@ -852,6 +888,52 @@ where
 {
     let path = path.as_ref().to_path_buf();
     let mut writer = SessionWriter::create_with_source_bytes(&path, session_id, source_bytes)?;
+    let mut entry_count = 0usize;
+    for entry in entries {
+        if let Err(error) = writer.write_entry(&entry, source_tier) {
+            drop(writer);
+            return cleanup_incomplete_cold_unit(&path, error);
+        }
+        entry_count += 1;
+    }
+    let mut handle = match writer.finish(path.clone()) {
+        Ok(handle) => handle,
+        Err(error) => return cleanup_incomplete_cold_unit(&path, error),
+    };
+    handle.stats.entry_count = entry_count;
+    Ok(handle)
+}
+
+/// 与 [`write_cold_unit_with_source_bytes`] 相同，但额外接受一批
+/// `extra_meta`（`(key, value)`），原样写入 `cold_meta`——供
+/// `archive-orphans` 子命令标记「本冷单元的容器 session_id 是归档器
+/// 合成的，不是原始遥测数据里存在过的值」（见
+/// `crate::session_select::GENERATED_SESSION_ID_META_KEY`/
+/// `crate::session_select::ORIGINAL_SESSION_ID_NULL_META_KEY`）。
+///
+/// **无损性不受影响**：`extra_meta` 只追加进 `cold_meta`（容器级元数据
+/// 表），`write_entry` 写入 `manifest_entry` 时仍然使用每个
+/// `Entry.session_id` 的原始值——生成的容器 id 与标记不会覆盖任何一个
+/// entry 自己的 `session_id`（与 [`write_cold_unit_with_source_bytes`]
+/// 的无损性保证完全一致，只是多存了两行审计元数据）。
+pub fn write_cold_unit_with_source_bytes_and_extra_meta<I>(
+    path: impl AsRef<Path>,
+    session_id: &str,
+    entries: I,
+    source_tier: SourceTier,
+    source_bytes: u64,
+    extra_meta: &[(&str, &str)],
+) -> Result<ColdUnitHandle, WriteError>
+where
+    I: IntoIterator<Item = Entry>,
+{
+    let path = path.as_ref().to_path_buf();
+    let mut writer = SessionWriter::create_with_source_bytes_and_extra_meta(
+        &path,
+        session_id,
+        source_bytes,
+        extra_meta,
+    )?;
     let mut entry_count = 0usize;
     for entry in entries {
         if let Err(error) = writer.write_entry(&entry, source_tier) {
