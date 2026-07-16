@@ -2,7 +2,7 @@
 
 use archiver::cli::{
     Cli, Command, run_archive, run_archive_legacy, run_dry_run, run_ledger_status, run_resume,
-    run_status,
+    run_status, run_verify_integrity,
 };
 use clap::Parser;
 
@@ -147,6 +147,17 @@ fn main() -> anyhow::Result<()> {
             if !confirm {
                 println!("（未传 --confirm，仅写冷单元 + 多源校验，未删除任何源数据/seal 文件）");
             }
+        }
+        Command::VerifyIntegrity { cold_unit } => {
+            let report = run_verify_integrity(&cold_unit)?;
+            println!(
+                "verify-integrity: 通过。format_version={} object_block={} object_index={} manifest_block={} sse_block={}",
+                report.format_version,
+                report.object_block_count,
+                report.object_index_count,
+                report.manifest_block_count,
+                report.sse_block_count,
+            );
         }
     }
 

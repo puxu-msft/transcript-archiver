@@ -574,6 +574,202 @@ fn read_entry_from_any_source(
     })
 }
 
+/// **AC6 完整性校验相关的错误**：任何一个变体都代表冷单元文件本身
+/// （不涉及源）存在结构性/内容性损坏。
+#[derive(Debug, Error)]
+pub enum IntegrityError {
+    #[error("sqlite 操作失败: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error(transparent)]
+    Format(#[from] crate::coldunit::format::FormatError),
+
+    #[error("object_block（block_id={block_id}）解压失败，疑似损坏: {source}")]
+    ObjectBlockDecompress {
+        block_id: i64,
+        #[source]
+        source: crate::coldunit::codec::BlockCodecError,
+    },
+
+    #[error(
+        "object_index（obj_id={obj_id}）引用了 block_id={block_id} 内 [{offset}, {offset_end}) 的切片，但该 block 解压后只有 {actual_len} 字节——冷单元已损坏（越界引用）"
+    )]
+    ObjectSliceOutOfRange {
+        obj_id: i64,
+        block_id: i64,
+        offset: i64,
+        offset_end: i64,
+        actual_len: usize,
+    },
+
+    #[error(
+        "object_index（obj_id={obj_id}）的内容 sha256 与索引记录的 hash 不一致——冷单元已损坏（内容被篡改或 block 数据错位）"
+    )]
+    ObjectHashMismatch { obj_id: i64 },
+
+    #[error("manifest_block（block_id={block_id}）解压失败，疑似损坏: {source}")]
+    ManifestBlockDecompress {
+        block_id: i64,
+        #[source]
+        source: crate::coldunit::codec::BlockCodecError,
+    },
+
+    #[error("sse_block（block_id={block_id}）解压失败，疑似损坏: {source}")]
+    SseBlockDecompress {
+        block_id: i64,
+        #[source]
+        source: crate::coldunit::codec::BlockCodecError,
+    },
+}
+
+/// 一次完整性校验的报告（AC6：能检出人为损坏；`ok` 为 `true` 时全部
+/// 检查项通过）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntegrityReport {
+    pub format_version: i64,
+    pub object_block_count: usize,
+    pub object_index_count: usize,
+    pub manifest_block_count: usize,
+    pub sse_block_count: usize,
+}
+
+/// **AC6：冷单元完整性校验命令**——独立于「与源比对」的
+/// [`verify_cold_unit_against_sources`]，本函数只检查冷单元**自身**的
+/// 结构完整性，不需要任何源连接（因此可以在源已删除之后，单独对一个
+/// 冷单元文件运行，例如运维定期抽查归档产物是否完好）。
+///
+/// 检查项（覆盖冷单元的三类分块存储：`object_block`/`manifest_block`/
+/// `sse_block`，见 `coldunit::format` 模块文档的表设计）：
+/// 1. `format_version` 可读且在本读取器支持范围内（复用
+///    [`crate::coldunit::format::read_format_version`]）。
+/// 2. 每一个 `object_index` 记录：定位到的 `object_block` 能正常
+///    zstd 解压；`[offset, offset+length)` 切片在解压结果范围内（不
+///    越界）；切片内容的 sha256 与索引记录的 `hash` 完全一致（**这是
+///    AC6"能检出人为损坏"的核心手段**——sha256 内容寻址天然提供了
+///    「切片被篡改就必然导致 hash 不匹配」的免费完整性校验能力，见
+///    `crate::dedup::hasher::content_hash` 同一套哈希算法）。
+/// 3. 每一个 `manifest_block`/`sse_block` 能正常 zstd 解压（这两类
+///    block 不像 `object_block` 那样有逐条 sha256 索引，只做「能否
+///    解压」这一层结构性检查——里面装的是 msgpack 编码的 ref 结构/
+///    sse 事件列，格式校验交给 `read_cold_unit_entries` 实际解码时
+///    做，这里只防"文件层面已经读不出字节"这类粗粒度损坏）。
+///
+/// **内存有界**：本函数逐个 block 解压、检查完立即丢弃，不会一次性
+/// 把整个冷单元的全部 block 都物化到内存（与 `coldunit::reader` 的
+/// `BoundedBlockCache` 同一设计取向，虽然这里是一次性顺序扫描不需要
+/// 缓存，但仍然保持"任意时刻只有一个 block 在内存里"的原则）。
+pub fn verify_cold_unit_integrity(cold_unit_path: &Path) -> Result<IntegrityReport, IntegrityError> {
+    let conn = Connection::open_with_flags(cold_unit_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+
+    let format_version = crate::coldunit::format::read_format_version(&conn)?;
+
+    // 1. object_block + object_index：逐条校验 sha256。
+    let object_index_rows: Vec<(i64, Vec<u8>, i64, i64, i64)> = {
+        let mut stmt = conn.prepare("SELECT obj_id, hash, block_id, offset, length FROM object_index ORDER BY block_id")?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    // 按 block_id 分组、逐 block 只解压一次（而不是每个 obj_id 都重新
+    // 解压同一个 block）——内存有界的同时也避免 O(objects) 次重复解压。
+    let mut current_block_id: Option<i64> = None;
+    let mut current_block_bytes: Vec<u8> = Vec::new();
+    for (obj_id, expected_hash, block_id, offset, length) in &object_index_rows {
+        if current_block_id != Some(*block_id) {
+            let compressed: Vec<u8> = conn.query_row(
+                "SELECT zstd_blob FROM object_block WHERE block_id = ?1",
+                [block_id],
+                |row| row.get(0),
+            )?;
+            current_block_bytes = crate::coldunit::codec::decompress_block(&compressed)
+                .map_err(|source| IntegrityError::ObjectBlockDecompress {
+                    block_id: *block_id,
+                    source,
+                })?;
+            current_block_id = Some(*block_id);
+        }
+
+        let offset = *offset;
+        let length = *length;
+        let offset_end = offset + length;
+        if offset < 0 || offset_end < 0 || offset_end as usize > current_block_bytes.len() {
+            return Err(IntegrityError::ObjectSliceOutOfRange {
+                obj_id: *obj_id,
+                block_id: *block_id,
+                offset,
+                offset_end,
+                actual_len: current_block_bytes.len(),
+            });
+        }
+
+        let slice = &current_block_bytes[offset as usize..offset_end as usize];
+        let actual_hash = crate::dedup::hasher::content_hash(slice);
+        if actual_hash.as_slice() != expected_hash.as_slice() {
+            return Err(IntegrityError::ObjectHashMismatch { obj_id: *obj_id });
+        }
+    }
+
+    // 2. manifest_block：逐个能否解压。
+    let manifest_block_ids: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT block_id FROM manifest_block ORDER BY block_id")?;
+        stmt.query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for block_id in &manifest_block_ids {
+        let compressed: Vec<u8> = conn.query_row(
+            "SELECT zstd_blob FROM manifest_block WHERE block_id = ?1",
+            [block_id],
+            |row| row.get(0),
+        )?;
+        crate::coldunit::codec::decompress_block(&compressed).map_err(|source| {
+            IntegrityError::ManifestBlockDecompress {
+                block_id: *block_id,
+                source,
+            }
+        })?;
+    }
+
+    // 3. sse_block：逐个能否解压。
+    let sse_block_ids: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT block_id FROM sse_block ORDER BY block_id")?;
+        stmt.query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for block_id in &sse_block_ids {
+        let compressed: Vec<u8> = conn.query_row(
+            "SELECT zstd_blob FROM sse_block WHERE block_id = ?1",
+            [block_id],
+            |row| row.get(0),
+        )?;
+        crate::coldunit::codec::decompress_block(&compressed).map_err(|source| {
+            IntegrityError::SseBlockDecompress {
+                block_id: *block_id,
+                source,
+            }
+        })?;
+    }
+
+    let object_block_count: usize = conn.query_row("SELECT COUNT(*) FROM object_block", [], |row| {
+        row.get::<_, i64>(0)
+    })? as usize;
+
+    Ok(IntegrityReport {
+        format_version,
+        object_block_count,
+        object_index_count: object_index_rows.len(),
+        manifest_block_count: manifest_block_ids.len(),
+        sse_block_count: sse_block_ids.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

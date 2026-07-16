@@ -43,7 +43,7 @@ use crate::delete::{self, DeleteError, MergedDeleteSources};
 use crate::ledger::{LedgerError, LedgerRecord, LedgerState, LedgerStore, SourceTier};
 use crate::merge::{self, MergeError, MergeSources};
 use crate::session_select::{self, SessionSelectConfig, SessionSelectError};
-use crate::verify::VerifyError;
+use crate::verify::{IntegrityError, IntegrityReport, VerifyError};
 
 /// 读取当前进程的峰值常驻内存（`VmHWM`，单位 KB）。Linux-only，零依赖
 /// （与 `tests/blocks_bounded_memory_test.rs`/`tests/top3_sessions_
@@ -204,6 +204,15 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         confirm: bool,
     },
+
+    /// **AC6：冷单元完整性校验**——独立于「与源比对」，只检查冷单元
+    /// 自身的结构完整性（object_index 逐条 sha256 校验 + 各分块能否
+    /// 解压），不需要任何源连接，可在源已删除之后单独对归档产物运行。
+    VerifyIntegrity {
+        /// 冷单元文件路径。
+        #[arg(long)]
+        cold_unit: PathBuf,
+    },
 }
 
 /// `status` 子命令的统计结果。
@@ -269,6 +278,12 @@ fn query_status(conn: &Connection) -> Result<StatusReport, StatusError> {
         stage_row_count,
         stage_bytes_total: stage_bytes_total.unwrap_or(0),
     })
+}
+
+/// `verify-integrity` 子命令：只包装 [`crate::verify::verify_cold_unit_integrity`]，
+/// 不需要任何源连接（AC6）。
+pub fn run_verify_integrity(cold_unit_path: &std::path::Path) -> Result<IntegrityReport, IntegrityError> {
+    crate::verify::verify_cold_unit_integrity(cold_unit_path)
 }
 
 /// `dry-run`/`archive` 子命令相关的错误。
